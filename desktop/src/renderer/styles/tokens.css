@@ -1,0 +1,177 @@
+/* LinkSwift Desktop — 2A 浮岛温润白瓷 / 曜石暗黑 Design Tokens */
+
+:root,
+[data-theme="light"] {
+  color-scheme: light;
+
+  /* Typography */
+  --font-sans: "Segoe UI Variable Display", "Segoe UI Variable Text", "SF Pro Display", "PingFang SC", "Microsoft YaHei UI", system-ui, -apple-system, sans-serif;
+  --font-mono: "Cascadia Code", "SF Mono", "JetBrains Mono", Consolas, monospace;
+
+  /* Motion Curves */
+  --ease-spring: cubic-bezier(0.22, 1, 0.36, 1);
+  --ease-snappy: cubic-bezier(0.16, 1, 0.3, 1);
+  --ease-bounce: cubic-bezier(0.34, 1.56, 0.64, 1);
+
+  /* Core Palette — 2A Warm Porcelain */
+  --shell-bg: #f3f1ec;
+  --canvas-bg: #ffffff;
+  --canvas-subtle: #faf9f6;
+  --nav-hover: rgba(28, 25, 23, 0.045);
+  --hairline: rgba(28, 25, 23, 0.065);
+  --hairline-strong: rgba(28, 25, 23, 0.125);
+  --ink: #1c1917;
+  --ink-2: #68635c;
+  --ink-3: #9e9890;
+
+  /* Brand & Semantic */
+  --accent: #2f5cf5;
+  --accent-soft: rgba(47, 92, 245, 0.09);
+  --accent-ink: #244de0;
+  --accent-glow: rgba(47, 92, 245, 0.3);
+  --accent-border: rgba(47, 92, 245, 0.35);
+
+  --ok: #15803d;
+  --ok-dot: #22c55e;
+  --ok-soft: rgba(34, 197, 94, 0.13);
+
+  --warn: #d97706;
+  --warn-soft: rgba(217, 119, 6, 0.12);
+
+  --danger: #dc2626;
+  --danger-soft: rgba(220, 38, 38, 0.1);
+
+  /* Surfaces & Elevation */
+  --surface-elevated: #ffffff;
+  --surface-card: #ffffff;
+  --surface-input: #faf9f6;
+  --surface-input-focus: #ffffff;
+  --surface-paste: rgba(255, 255, 255, 0.78);
+  --surface-paste-hover: #ffffff;
+  --surface-slider: #ffffff;
+  --surface-engine: rgba(255, 255, 255, 0.84);
+  --surface-engine-hover: #ffffff;
+  --surface-glass: rgba(255, 255, 255, 0.94);
+  --surface-popover: rgba(255, 255, 255, 0.98);
+  --backdrop-scrim: rgba(28, 25, 23, 0.22);
+
+  --kbd-bg: rgba(28, 25, 23, 0.05);
+  --seg-pending: rgba(28, 25, 23, 0.075);
+  --scrollbar-thumb: rgba(28, 25, 23, 0.12);
+  --scrollbar-thumb-hover: rgba(28, 25, 23, 0.22);
+
+  --toast-bg: rgba(28, 25, 23, 0.92);
+  --toast-ink: #ffffff;
+  --toast-border: rgba(255, 255, 255, 0.1);
+  --toast-action-bg: rgba(255, 255, 255, 0.16);
+  --toast-action-hover: rgba(255, 255, 255, 0.24);
+
+  --bar-gradient: linear-gradient(90deg, #2f5cf5, #60a5fa);
+  --bar-shimmer: linear-gradient(90deg, transparent 0%, rgba(255, 255, 255, 0.48) 50%, transparent 100%);
+  --spark-stroke: #2f5cf5;
+  --spark-fill-top: rgba(47, 92, 245, 0.22);
+  --spark-fill-bottom: rgba(47, 92, 245, 0);
+
+  --shadow-canvas:
+    0 1px 2px rgba(28, 25, 23, 0.04),
+    0 8px 28px -12px rgba(28, 25, 23, 0.08),
+    0 0 0 1px var(--hairline);
+  --shadow-slider:
+    0 1px 2px rgba(20, 20, 20, 0.06),
+    0 4px 12px rgba(20, 20, 20, 0.045);
+  --shadow-card: 0 1px 3px rgba(15, 23, 42, 0.03);
+  --shadow-card-hover: 0 8px 20px rgba(28, 25, 23, 0.08);
+  --shadow-popover: 0 16px 40px -10px rgba(28, 25, 23, 0.18), 0 0 0 1px var(--hairline-strong);
+  --shadow-modal: 0 28px 64px -12px rgba(28, 25, 23, 0.26);
+  --shadow-btn-cta: 0 2px 9px rgba(47, 92, 245, 0.28);
+  --shadow-btn-cta-hover: 0 5px 14px rgba(47, 92, 245, 0.35);
+}
+
+[data-theme="dark"] {
+  color-scheme: dark;
+
+  /* Core Palette — Warm Obsidian Dark */
+  --shell-bg: #141416;
+  --canvas-bg: #1b1c1f;
+  --canvas-subtle: #222327;
+  --nav-hover: rgba(255, 255, 255, 0.06);
+  --hairline: rgba(255, 255, 255, 0.08);
+  --hairline-strong: rgba(255, 255, 255, 0.15);
+  --ink: #f3f2ef;
+  --ink-2: #a5a29c;
+  --ink-3: #716e68;
+
+  /* Brand & Semantic */
+  --accent: #5b82ff;
+  --accent-soft: rgba(91, 130, 255, 0.15);
+  --accent-ink: #82a0ff;
+  --accent-glow: rgba(91, 130, 255, 0.36);
+  --accent-border: rgba(91, 130, 255, 0.42);
+
+  --ok: #4ade80;
+  --ok-dot: #22c55e;
+  --ok-soft: rgba(34, 197, 94, 0.16);
+
+  --warn: #fbbf24;
+  --warn-soft: rgba(251, 191, 36, 0.14);
+
+  --danger: #f87171;
+  --danger-soft: rgba(248, 113, 113, 0.14);
+
+  /* Surfaces & Elevation */
+  --surface-elevated: #24262b;
+  --surface-card: #202126;
+  --surface-input: #17181b;
+  --surface-input-focus: #222429;
+  --surface-paste: rgba(255, 255, 255, 0.055);
+  --surface-paste-hover: rgba(255, 255, 255, 0.095);
+  --surface-slider: #26282e;
+  --surface-engine: rgba(34, 35, 39, 0.9);
+  --surface-engine-hover: #282a30;
+  --surface-glass: rgba(27, 28, 31, 0.95);
+  --surface-popover: rgba(30, 31, 36, 0.98);
+  --backdrop-scrim: rgba(0, 0, 0, 0.56);
+
+  --kbd-bg: rgba(255, 255, 255, 0.08);
+  --seg-pending: rgba(255, 255, 255, 0.085);
+  --scrollbar-thumb: rgba(255, 255, 255, 0.14);
+  --scrollbar-thumb-hover: rgba(255, 255, 255, 0.24);
+
+  --toast-bg: rgba(39, 41, 48, 0.96);
+  --toast-ink: #f3f2ef;
+  --toast-border: rgba(255, 255, 255, 0.14);
+  --toast-action-bg: rgba(91, 130, 255, 0.24);
+  --toast-action-hover: rgba(91, 130, 255, 0.36);
+
+  --bar-gradient: linear-gradient(90deg, #5b82ff, #8ab0ff);
+  --bar-shimmer: linear-gradient(90deg, transparent 0%, rgba(255, 255, 255, 0.32) 50%, transparent 100%);
+  --spark-stroke: #5b82ff;
+  --spark-fill-top: rgba(91, 130, 255, 0.28);
+  --spark-fill-bottom: rgba(91, 130, 255, 0);
+
+  --shadow-canvas:
+    0 2px 6px rgba(0, 0, 0, 0.34),
+    0 12px 32px -12px rgba(0, 0, 0, 0.52),
+    0 0 0 1px var(--hairline);
+  --shadow-slider:
+    0 1px 2px rgba(0, 0, 0, 0.3),
+    0 4px 12px rgba(0, 0, 0, 0.24),
+    inset 0 1px 0 rgba(255, 255, 255, 0.06);
+  --shadow-card: 0 2px 6px rgba(0, 0, 0, 0.22);
+  --shadow-card-hover: 0 10px 24px rgba(0, 0, 0, 0.38);
+  --shadow-popover: 0 18px 42px -10px rgba(0, 0, 0, 0.62), 0 0 0 1px var(--hairline-strong);
+  --shadow-modal: 0 28px 64px -12px rgba(0, 0, 0, 0.68);
+  --shadow-btn-cta: 0 2px 10px rgba(91, 130, 255, 0.32);
+  --shadow-btn-cta-hover: 0 5px 16px rgba(91, 130, 255, 0.44);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+}
