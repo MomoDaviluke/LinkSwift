@@ -1,0 +1,2 @@
+*.ico binary -working-tree-encoding -eol
+*.icns binary -working-tree-encoding -eol
