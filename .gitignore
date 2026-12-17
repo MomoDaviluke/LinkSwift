@@ -1,3 +1,13 @@
 temp/
 node_modules
 package-lock.json
+!desktop/package-lock.json
+.superpowers/
+desktop/out/
+desktop/dist/
+desktop/release/
+desktop/resources/vendor/
+desktop/coverage/
+desktop/.env*
+*.tsbuildinfo
+*.log

@@ -1,6 +1,7 @@
 import js from "@eslint/js";
 
 export default [
+	{ ignores: ["desktop/**"] },
 	js.configs.recommended,
 	{
 		files: ["**/*.user.js"],
