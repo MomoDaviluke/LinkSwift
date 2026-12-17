@@ -1,0 +1,89 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512" fill="none">
+  <defs>
+    <!-- Indigo floating-island base gradient -->
+    <linearGradient id="bgGrad" x1="48" y1="24" x2="464" y2="488" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#4D7AFF" />
+      <stop offset="48%" stop-color="#2F5CF5" />
+      <stop offset="100%" stop-color="#1C3BC2" />
+    </linearGradient>
+
+    <!-- Soft porcelain top atmospheric glow -->
+    <radialGradient id="topGlow" cx="256" cy="84" r="276" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.24" />
+      <stop offset="52%" stop-color="#A8C2FF" stop-opacity="0.06" />
+      <stop offset="100%" stop-color="#2F5CF5" stop-opacity="0" />
+    </radialGradient>
+
+    <!-- Gentle bottom grounding depth -->
+    <linearGradient id="bottomDepth" x1="256" y1="312" x2="256" y2="488" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#132682" stop-opacity="0" />
+      <stop offset="100%" stop-color="#0E1E6B" stop-opacity="0.22" />
+    </linearGradient>
+
+    <!-- Restrained warm-porcelain inner rim -->
+    <linearGradient id="rimGrad" x1="256" y1="24" x2="256" y2="488" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.34" />
+      <stop offset="45%" stop-color="#FFFFFF" stop-opacity="0.10" />
+      <stop offset="100%" stop-color="#FFFFFF" stop-opacity="0.04" />
+    </linearGradient>
+
+    <!-- Warm porcelain white cloud fill -->
+    <linearGradient id="cloudGrad" x1="256" y1="120" x2="256" y2="294" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFFFF" />
+      <stop offset="72%" stop-color="#F7FAFF" />
+      <stop offset="100%" stop-color="#E9F0FF" />
+    </linearGradient>
+
+    <!-- High-speed downward lightning bolt fill -->
+    <linearGradient id="boltGrad" x1="256" y1="202" x2="256" y2="394" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFFFF" />
+      <stop offset="65%" stop-color="#F3F8FF" />
+      <stop offset="100%" stop-color="#DCEAFF" />
+    </linearGradient>
+
+    <!-- Soft floating shadow -->
+    <filter id="symbolShadow" x="88" y="96" width="336" height="336" filterUnits="userSpaceOnUse" color-interpolation-filters="sRGB">
+      <feDropShadow dx="0" dy="10" stdDeviation="10" flood-color="#102175" flood-opacity="0.24" />
+    </filter>
+
+    <!-- Clean negative-space channel carved between cloud and bolt -->
+    <mask id="boltCutout" maskUnits="userSpaceOnUse" x="0" y="0" width="512" height="512">
+      <rect x="0" y="0" width="512" height="512" fill="#FFFFFF" />
+      <path
+        d="M 251 202 L 289 202 L 267 272 L 303 272 L 241 394 L 251 306 L 209 306 Z"
+        fill="#000000"
+        stroke="#000000"
+        stroke-width="28"
+        stroke-linejoin="round"
+        stroke-linecap="round"
+      />
+    </mask>
+  </defs>
+
+  <!-- Rounded-square indigo gradient base plate -->
+  <rect x="24" y="24" width="464" height="464" rx="112" ry="112" fill="url(#bgGrad)" />
+  <rect x="24" y="24" width="464" height="464" rx="112" ry="112" fill="url(#topGlow)" />
+  <rect x="24" y="24" width="464" height="464" rx="112" ry="112" fill="url(#bottomDepth)" />
+  <rect x="25.5" y="25.5" width="461" height="461" rx="110.5" ry="110.5" stroke="url(#rimGrad)" stroke-width="2.5" />
+
+  <!-- Centered cloud + high-speed downward lightning bolt -->
+  <g filter="url(#symbolShadow)">
+    <!-- Warm porcelain white cloud -->
+    <g mask="url(#boltCutout)" fill="url(#cloudGrad)">
+      <circle cx="174" cy="240" r="54" />
+      <circle cx="244" cy="194" r="74" />
+      <circle cx="332" cy="234" r="60" />
+      <rect x="174" y="234" width="158" height="60" />
+    </g>
+
+    <!-- High-speed downward lightning arrow -->
+    <path
+      d="M 251 202 L 289 202 L 267 272 L 303 272 L 241 394 L 251 306 L 209 306 Z"
+      fill="url(#boltGrad)"
+      stroke="url(#boltGrad)"
+      stroke-width="7"
+      stroke-linejoin="round"
+      stroke-linecap="round"
+    />
+  </g>
+</svg>

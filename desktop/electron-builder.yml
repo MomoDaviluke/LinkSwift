@@ -1,0 +1,48 @@
+appId: com.linkswift.desktop
+productName: LinkSwift Desktop
+copyright: Copyright © 2026 LinkSwift
+asar: true
+
+directories:
+  output: release
+  buildResources: resources
+
+files:
+  - out/**/*
+  - package.json
+  - "!src/**"
+  - "!tests/**"
+  - "!scripts/**"
+  - "!resources/vendor/**"
+
+extraResources:
+  - from: resources/vendor
+    to: vendor
+    filter:
+      - "**/*"
+  - from: resources
+    to: "."
+    filter:
+      - "icon.png"
+
+win:
+  icon: resources/icon.ico
+  artifactName: LinkSwift-Desktop-${version}-${arch}.${ext}
+  target:
+    - target: portable
+      arch:
+        - x64
+    - target: nsis
+      arch:
+        - x64
+
+nsis:
+  oneClick: false
+  allowToChangeInstallationDirectory: true
+  createDesktopShortcut: true
+  createStartMenuShortcut: true
+  shortcutName: LinkSwift Desktop
+  artifactName: LinkSwift-Desktop-${version}-setup.${ext}
+
+portable:
+  artifactName: LinkSwift-Desktop-${version}-portable.exe
