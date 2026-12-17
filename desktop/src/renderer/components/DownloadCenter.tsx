@@ -17,6 +17,7 @@ import {
 } from 'lucide-react';
 import { clamp, formatBytes, formatEta, formatSpeed, sanitizeFilename } from '../../shared/format';
 import { getPanMeta, isHttpUrl } from '../../shared/pans';
+import { downloadIssueText, renewalCode } from '../downloadFeedback';
 import type {
   AppConfig,
   CommandFormat,
@@ -83,7 +84,7 @@ function isIssueGroup(status: DownloadStatus): boolean {
   return status === 'error' || status === 'expired' || status === 'canceled';
 }
 
-function getStatusBadge(status: DownloadStatus): {
+function getStatusBadge(status: DownloadStatus, errorMessage?: string): {
   label: string;
   tone: 'ok' | 'accent' | 'warn' | 'danger' | 'muted';
 } {
@@ -101,7 +102,7 @@ function getStatusBadge(status: DownloadStatus): {
     case 'completed':
       return { label: '已完成', tone: 'ok' };
     case 'expired':
-      return { label: '链接已过期', tone: 'warn' };
+      return { label: renewalCode(errorMessage) === '403' ? '访问受限' : '链接已过期', tone: 'warn' };
     case 'error':
       return { label: '下载异常', tone: 'danger' };
     case 'canceled':
@@ -480,7 +481,7 @@ export function DownloadCenter({
       ) : (
         <div className="task-list">
           {filteredTasks.map((task) => {
-            const statusInfo = getStatusBadge(task.status);
+            const statusInfo = getStatusBadge(task.status, task.errorMessage);
             const panMeta = task.panId ? getPanMeta(task.panId) : null;
             const pct =
               task.status === 'completed'
@@ -615,19 +616,16 @@ export function DownloadCenter({
                 )}
 
                 {/* Error Notice */}
-                {task.status === 'error' && task.errorMessage && (
+                {task.status === 'error' && (
                   <div className="task-callout error">
-                    <span>{task.errorMessage}</span>
+                    <span>{downloadIssueText(task)}</span>
                   </div>
                 )}
 
                 {/* Expired URL Renewal Inline Form */}
                 {task.status === 'expired' && (
                   <div className="task-callout expired">
-                    <span>
-                      {task.errorMessage ||
-                        '直链已过期（403/410）。在网盘重新解析新直链并粘贴到下方，即可保留已下载字节无缝续传。'}
-                    </span>
+                    <span>{downloadIssueText(task)}</span>
                     <div className="renew-row">
                       <input
                         type="url"

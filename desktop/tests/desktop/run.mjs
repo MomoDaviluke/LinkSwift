@@ -1,0 +1,151 @@
+// Run from desktop/ with npm run test:desktop. No vendor sync or cloud sign-in.
+import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
+import { createHash } from 'node:crypto';
+import { once } from 'node:events';
+import { existsSync } from 'node:fs';
+import { mkdir, mkdtemp, readFile, readdir, realpath, rm } from 'node:fs/promises';
+import { createServer } from 'node:http';
+import { tmpdir } from 'node:os';
+import { basename, dirname, join } from 'node:path';
+import electron from 'electron';
+import { build } from 'electron-vite';
+
+// Distinct contents even at equal sizes: exchanging two tasks must fail verification.
+// The renewed link is the only alias, serving exactly the original bytes.
+const checkpoint = 256 * 1024;
+const hash = data => createHash('sha256').update(data).digest('hex');
+function sample(seed) {
+  const data = Buffer.alloc(4 * 1024 * 1024 + 17);
+  for (let i = 0; i < data.length; i++) data[i] = (i * seed) ^ (i >>> 9) ^ (i >>> 17);
+  return { data, digest: hash(data) };
+}
+const samples = new Map([
+  ['resume.bin', sample(71)], ['expiring.bin', sample(83)], ['retry.bin', sample(97)]
+]);
+const requests = [];
+let stage = 'pause';
+let retryFailed = false;
+const fixture = createServer((req, res) => {
+  const match = /^bytes=(\d+)-(\d+)$/.exec(req.headers.range ?? '');
+  const start = Number(match?.[1]);
+  const end = Number(match?.[2]);
+  const file = req.url?.slice(1);
+  const resource = samples.get(file === 'renewed.bin' ? 'expiring.bin' : file);
+  if (req.method !== 'GET' || !resource || !match || start > end || end >= resource.data.length) {
+    res.writeHead(400).end();
+    return;
+  }
+  const { data: source, digest } = resource;
+  let status = 206;
+  if (stage === 'resume' && file === 'expiring.bin') status = 410;
+  if (file === 'retry.bin' && !retryFailed) {
+    status = 404;
+    retryFailed = true;
+  }
+  requests.push({ file, stage, start, end, status });
+  if (status !== 206) {
+    res.writeHead(status).end();
+    return;
+  }
+  res.writeHead(206, {
+    'Accept-Ranges': 'bytes',
+    'Content-Range': 'bytes ' + start + '-' + end + '/' + source.length,
+    'Content-Length': end - start + 1,
+    'ETag': '"' + digest + '"'
+  });
+  // Hold the socket after exactly 256 KiB per segment until the UI pauses it.
+  // Unlike a sleep this cannot finish before a slow renderer gets scheduled.
+  if (stage === 'pause' && end > 0) res.write(source.subarray(start, start + checkpoint));
+  else res.end(source.subarray(start, end + 1));
+});
+
+const temp = await realpath(tmpdir());
+const root = await mkdtemp(join(temp, 'linkswift-offline-'));
+const profile = join(root, 'profile');
+const downloads = join(root, 'downloads');
+const outDir = join(root, 'build');
+const json = async path => JSON.parse(await readFile(path, 'utf8'));
+
+async function launch() {
+  const env = { ...process.env, LINKSWIFT_QA_STAGE: stage, LINKSWIFT_QA_PORT: String(fixture.address().port) };
+  for (const key of ['ELECTRON_RUN_AS_NODE', 'ELECTRON_RENDERER_URL', 'NODE_OPTIONS', 'NODE_USE_ENV_PROXY']) {
+    delete env[key];
+  }
+  const child = spawn(electron, [join(outDir, 'main/index.js'), '--user-data-dir=' + profile], {
+    env, windowsHide: true, stdio: 'inherit', timeout: 60_000
+  });
+  const [code, signal] = await once(child, 'close');
+  const path = join(root, stage + '.json');
+  assert(existsSync(path), stage + ': no receipt from Electron (' + (signal || code) + ')');
+  const receipt = await json(path);
+  assert(receipt.ok, receipt.error);
+  assert.equal(code, 0);
+  console.log(stage + ': Electron PID ' + receipt.pid + ', real shell controls and download IPC passed');
+  return json(join(profile, 'downloads.json'));
+}
+
+try {
+  await mkdir(profile);
+  await mkdir(downloads);
+  await build({
+    configFile: 'tests/desktop/electron.vite.config.ts',
+    build: { outDir, emptyOutDir: false },
+    logLevel: 'warn', envFile: false
+  });
+  fixture.listen(0, '127.0.0.1');
+  await once(fixture, 'listening');
+
+  const paused = await launch();
+  assert.equal(paused.length, 2);
+  for (const task of paused) {
+    assert.equal(task.status, 'paused');
+    const source = samples.get(task.filename).data;
+    assert.equal(task.downloadedBytes, 2 * checkpoint);
+    assert.equal(task.segments.length, 2);
+    const path = join(downloads, task.filename + '.lswift-' + task.id);
+    const meta = await json(path + '.meta.json');
+    assert.equal(meta.id, task.id);
+    assert.equal(meta.segments.length, 2);
+    const data = await readFile(path + '.part');
+    for (const seg of meta.segments) {
+      assert.equal(seg.downloaded, checkpoint);
+      const end = seg.start + seg.downloaded;
+      assert(data.subarray(seg.start, end).equals(source.subarray(seg.start, end)));
+    }
+    assert(!existsSync(join(downloads, task.filename)));
+  }
+
+  stage = 'resume';
+  const finished = await launch();
+  assert.equal(finished.length, 3);
+  for (const task of paused) {
+    const done = finished.find(t => t.id === task.id);
+    assert.equal(done?.filename, task.filename);
+    const file = task.filename === 'expiring.bin' ? 'renewed.bin' : task.filename;
+    assert.equal(new URL(done.url).pathname, '/' + file);
+    const actual = requests.filter(r => r.stage === 'resume' && r.file === file && r.end > 0);
+    assert.deepEqual(actual.map(r => [r.start, r.end]).sort(),
+      task.segments.map(seg => [seg.start + seg.downloaded, seg.end]).sort());
+    console.log(task.filename + ': same ID, exact resume offsets ' + actual.map(r => r.start).join(', '));
+  }
+  assert(requests.some(r => r.status === 410));
+  assert(requests.some(r => r.status === 404));
+  for (const task of finished) {
+    assert.equal(task.status, 'completed');
+    const { data, digest } = samples.get(task.filename);
+    assert.equal(task.downloadedBytes, data.length);
+    assert.equal(hash(await readFile(join(downloads, task.filename))), digest);
+    console.log(task.filename + ': SHA-256 ' + digest);
+  }
+  assert.deepEqual((await readdir(downloads)).sort(), ['expiring.bin', 'resume.bin', 'retry.bin']);
+  console.log('PASS: restart, 410 renewal, 404 retry; distinct SHA-256s match, no leftover partials.');
+} finally {
+  fixture.close();
+  fixture.closeAllConnections();
+  // Only remove the private mkdtemp child, never a supplied project or user path.
+  assert.equal(dirname(root), temp);
+  assert(basename(root).startsWith('linkswift-offline-'));
+  assert.equal(await realpath(root), root);
+  await rm(root, { recursive: true, maxRetries: 4, retryDelay: 150 });
+}

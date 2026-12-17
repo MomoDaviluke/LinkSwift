@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { PANS } from '../../shared/pans';
+import { externalPushToast } from '../downloadFeedback';
 import type {
   AppConfig,
   AppConfigPatch,
@@ -529,9 +530,15 @@ export function useAppStore() {
   const retryDownload = useCallback(
     async (id: string) => {
       const api = window.linkswift;
-      if (!api) return;
+      if (!api) {
+        showToast({ level: 'error', text: '桌面接口未就绪，暂时无法重试' });
+        return;
+      }
       try {
-        await api.download.retry(id);
+        const accepted = await api.download.retry(id);
+        if (!accepted) {
+          showToast({ level: 'info', text: '本次重试未受理，请查看任务状态' });
+        }
         await refreshDownloads();
       } catch (err) {
         showToast({ level: 'error', text: toErrorMessage(err, '重试任务失败') });
@@ -599,20 +606,18 @@ export function useAppStore() {
     async (req: ExternalPushRequest): Promise<ExternalPushResult> => {
       const api = window.linkswift;
       if (!api) {
-        return { ok: false, message: '桌面接口未就绪' };
-      }
-      try {
-        const res = await api.external.push(req);
-        showToast({
-          level: res.ok ? 'success' : 'error',
-          text: res.message || (res.ok ? `已推送至 ${req.target.toUpperCase()}` : '推送失败')
-        });
-        return res;
-      } catch (err) {
-        const message = toErrorMessage(err, '推送至外部下载器失败');
+        const message = '桌面接口未就绪，暂时无法推送';
         showToast({ level: 'error', text: message });
         return { ok: false, message };
       }
+      let result: ExternalPushResult;
+      try {
+        result = await api.external.push(req);
+      } catch (err) {
+        result = { ok: false, message: toErrorMessage(err, '推送至外部下载器失败') };
+      }
+      showToast(externalPushToast(req.target, result));
+      return result;
     },
     [showToast]
   );

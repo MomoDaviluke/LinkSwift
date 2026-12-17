@@ -1,0 +1,46 @@
+import type {
+  DownloadTaskSnapshot,
+  ExternalPushResult,
+  ExternalPushTarget,
+  ToastMessage
+} from '../shared/types';
+
+export function renewalCode(message?: string): string | undefined {
+  return /^HTTP (403|410)(?:$|:)/.exec(message?.trim() ?? '')?.[1];
+}
+
+export function downloadIssueText(task: Pick<DownloadTaskSnapshot, 'status' | 'errorMessage'>): string {
+  const message = task.errorMessage?.trim();
+  if (task.status === 'expired') {
+    const code = renewalCode(message);
+    const reason = code === '403'
+      ? 'HTTP 403：访问被拒，请检查下载权限或直链是否过期。'
+      : code === '410' ? 'HTTP 410：原直链已失效。' : '原直链可能已失效或无权访问。';
+    return reason + '请粘贴同一文件的新直链。不支持续传时，将从头下载。';
+  }
+  if (message === 'HTTP 401') return 'HTTP 401：需要身份验证。请检查来源网站的登录状态和下载权限。';
+  if (message === 'HTTP 404') return 'HTTP 404：未找到文件。请确认原直链可用后，在此任务上重试。';
+  return message || '下载失败。请检查直链和网络连接后重试。';
+}
+
+const targetNames = { aria2: 'Aria2', bitcomet: 'BitComet', abdm: 'ABDM', idm: 'IDM' };
+
+export function externalPushToast(
+  target: ExternalPushTarget,
+  result: ExternalPushResult
+): Omit<ToastMessage, 'id'> {
+  const name = targetNames[target];
+  if (result.ok) return { level: 'success', text: result.message || `已推送至 ${name}` };
+
+  // Don't echo a failed command line or a third-party response with private URL parameters.
+  const http = /^(?:Aria2|BitComet|ABDM) 请求失败（(HTTP \d{3})）$/.exec(result.message)?.[1];
+  let text = http ? `${name} 推送失败（${http}）` : `${name} 推送失败，请测试连接`;
+  if (target === 'idm') {
+    text = /^(未检测到 IDM|IDM 可执行文件不存在)/.test(result.message)
+      ? '未找到 IDM，请检查 IDMan.exe 路径'
+      : 'IDM 推送失败，请检查安装和配置';
+  } else if (target === 'aria2' && result.message === '未配置 Aria2 服务器') {
+    text = result.message;
+  }
+  return { level: 'error', text, actionLabel: '检查设置', actionRoute: 'settings' };
+}
