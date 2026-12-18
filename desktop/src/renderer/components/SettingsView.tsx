@@ -16,7 +16,7 @@ import {
   Wifi,
   XCircle
 } from 'lucide-react';
-import { clamp } from '../../shared/format';
+import { clamp, MAX_DOWNLOAD_THREADS } from '../../shared/format';
 import type {
   AbdmConfig,
   AppConfig,
@@ -406,26 +406,54 @@ export function SettingsView({
           <div className="setting-row">
             <div className="setting-info">
               <div className="setting-label">默认分片线程数</div>
-              <div className="setting-help">单个任务同时开启的分片连接数（推荐 8–12）</div>
+              <div className="setting-help">
+                单个任务同时开启的分片连接数（推荐 8–32，单连接限速网盘可适当调高）
+              </div>
             </div>
             <div className="setting-control">
               <div className="range-wrap">
                 <input
                   type="range"
                   min={1}
-                  max={16}
+                  max={MAX_DOWNLOAD_THREADS}
                   step={1}
                   className="range-input"
                   value={config.defaultThreads}
                   onChange={(e) =>
                     void onUpdateConfig(
-                      { defaultThreads: clamp(Number(e.target.value), 1, 16) },
+                      { defaultThreads: clamp(Number(e.target.value), 1, MAX_DOWNLOAD_THREADS) },
                       true
                     )
                   }
                 />
                 <span className="range-pill">{config.defaultThreads} 线程</span>
               </div>
+            </div>
+          </div>
+
+          <div className="setting-row">
+            <div className="setting-info">
+              <div className="setting-label">智能自适应并发（千兆优化）</div>
+              <div className="setting-help">
+                根据实时带宽与源站限流信号自动调节并发连接数（上限不超过上方线程设置），避免高并发触发 CDN 限流
+              </div>
+            </div>
+            <div className="setting-control">
+              <button
+                type="button"
+                role="switch"
+                aria-label="智能自适应并发（千兆优化）"
+                aria-checked={config.adaptiveConcurrency}
+                className={`switch${config.adaptiveConcurrency ? ' on' : ''}`}
+                onClick={() =>
+                  void onUpdateConfig(
+                    { adaptiveConcurrency: !config.adaptiveConcurrency },
+                    true
+                  )
+                }
+              >
+                <span className="switch-thumb" />
+              </button>
             </div>
           </div>
 

@@ -21,6 +21,17 @@ afterEach(() => {
 });
 
 describe('createDefaultConfig', () => {
+  it('reads old settings, saves compact independently and rejects unknown densities', async () => {
+    const dir = makeTempDir();
+    const path = join(dir, 'config.json');
+    writeFileSync(path, JSON.stringify({theme: 'dark', downloadDensity: 'broken'}));
+    const store = new ConfigStore(path, dir);
+    expect(store.get().downloadDensity).toBe('standard');
+    await store.update({downloadDensity: 'compact'});
+    await store.update({defaultThreads: 12});
+    await store.flush();
+    expect(new ConfigStore(path, dir).get()).toMatchObject({theme:'dark', downloadDensity:'compact', defaultThreads:12});
+  });
   it('returns expected default values with provided downloadDir', () => {
     const cfg = createDefaultConfig('D:\\Downloads');
     expect(cfg).toEqual({
@@ -29,8 +40,10 @@ describe('createDefaultConfig', () => {
       maxConcurrentTasks: 3,
       speedLimitBps: 0,
       theme: 'light',
+      downloadDensity: 'standard',
       minimizeToTray: false,
       autoInterceptScriptDownload: true,
+      adaptiveConcurrency: true,
       external: {
         aria2: [
           {
@@ -110,7 +123,7 @@ describe('ConfigStore', () => {
 
     const loaded = new ConfigStore(dirtyFile, 'C:\\DL').get();
     expect(loaded.downloadDir).toBe('C:\\DL');
-    expect(loaded.defaultThreads).toBe(16);
+    expect(loaded.defaultThreads).toBe(64);
     expect(loaded.maxConcurrentTasks).toBe(1);
     expect(loaded.speedLimitBps).toBe(0);
     expect(loaded.theme).toBe('light');
@@ -145,7 +158,7 @@ describe('ConfigStore', () => {
       speedLimitBps: 1024.9,
       theme: 'system'
     });
-    expect(store.get().defaultThreads).toBe(16);
+    expect(store.get().defaultThreads).toBe(64);
     expect(store.get().maxConcurrentTasks).toBe(5);
     expect(store.get().speedLimitBps).toBe(1024);
     expect(store.get().theme).toBe('system');
@@ -227,5 +240,45 @@ describe('ConfigStore', () => {
       apiKey: 'xyz',
       dir: ''
     });
+  });
+
+  it('defaults adaptiveConcurrency to true and persists boolean updates', async () => {
+    const dir = makeTempDir();
+    const file = join(dir, 'config.json');
+    const store = new ConfigStore(file, 'C:\\DL');
+
+    expect(store.get().adaptiveConcurrency).toBe(true);
+    await store.update({ adaptiveConcurrency: false });
+    expect(store.get().adaptiveConcurrency).toBe(false);
+    await store.flush();
+
+    const reloaded = new ConfigStore(file, 'C:\\DL');
+    expect(reloaded.get().adaptiveConcurrency).toBe(false);
+  });
+
+  it('falls back adaptiveConcurrency to true when legacy config omits or corrupts it', () => {
+    const dir = makeTempDir();
+    const missingFile = join(dir, 'missing-field.json');
+    writeFileSync(missingFile, JSON.stringify({ defaultThreads: 12 }), 'utf8');
+    expect(new ConfigStore(missingFile, 'C:\\DL').get().adaptiveConcurrency).toBe(true);
+
+    const invalidFile = join(dir, 'invalid-field.json');
+    writeFileSync(invalidFile, JSON.stringify({ adaptiveConcurrency: 'invalid' }), 'utf8');
+    expect(new ConfigStore(invalidFile, 'C:\\DL').get().adaptiveConcurrency).toBe(true);
+  });
+
+  it('preserves existing adaptiveConcurrency value when update receives a non-boolean', async () => {
+    const dir = makeTempDir();
+    const file = join(dir, 'config.json');
+    const store = new ConfigStore(file, 'C:\\DL');
+
+    await store.update({ adaptiveConcurrency: false });
+    expect(store.get().adaptiveConcurrency).toBe(false);
+
+    await store.update({ adaptiveConcurrency: 'invalid' as unknown as boolean });
+    expect(store.get().adaptiveConcurrency).toBe(false);
+    await store.flush();
+
+    expect(new ConfigStore(file, 'C:\\DL').get().adaptiveConcurrency).toBe(false);
   });
 });

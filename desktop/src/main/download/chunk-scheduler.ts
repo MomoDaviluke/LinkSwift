@@ -1,8 +1,9 @@
-import { clamp } from '../../shared/format';
+import { clamp, MAX_DOWNLOAD_THREADS } from '../../shared/format';
 import type { SegmentProgress } from '../../shared/types';
 
 export const DEFAULT_MIN_CHUNK_BYTES = 2 * 1024 * 1024;
-export const DEFAULT_MIN_SPLIT_REMAINING = 2 * 1024 * 1024;
+export const DEFAULT_MIN_SPLIT_REMAINING = 512 * 1024;
+const SLOW_SEGMENT_MEDIAN_FLOOR_BPS = 128 * 1024;
 
 export function planSegments(
   totalBytes: number,
@@ -18,7 +19,11 @@ export function planSegments(
     return [];
   }
 
-  const safeThreads = clamp(Math.floor(Number.isFinite(threads) ? threads : 1), 1, 16);
+  const safeThreads = clamp(
+    Math.floor(Number.isFinite(threads) ? threads : 1),
+    1,
+    MAX_DOWNLOAD_THREADS
+  );
   const safeMinChunk = Math.max(
     1,
     Math.floor(Number.isFinite(minChunkBytes) ? minChunkBytes : DEFAULT_MIN_CHUNK_BYTES)
@@ -60,9 +65,19 @@ export function planSegments(
   return segments;
 }
 
+function computeMedian(values: number[]): number {
+  if (values.length === 0) return 0;
+  const sorted = [...values].sort((a, b) => a - b);
+  const mid = Math.floor(sorted.length / 2);
+  return sorted.length % 2 === 1
+    ? sorted[mid]
+    : (sorted[mid - 1] + sorted[mid]) / 2;
+}
+
 export function stealSegment(
   segments: SegmentProgress[],
-  minSplitRemaining = DEFAULT_MIN_SPLIT_REMAINING
+  minSplitRemaining = DEFAULT_MIN_SPLIT_REMAINING,
+  segmentSpeeds?: ReadonlyMap<number, number>
 ): SegmentProgress | null {
   const threshold = Math.max(
     2,
@@ -71,14 +86,42 @@ export function stealSegment(
 
   let best: SegmentProgress | null = null;
   let bestRemaining = 0;
+  let bestScore = -1;
+
+  const positiveSpeeds: number[] = [];
+  if (segmentSpeeds && segmentSpeeds.size > 0) {
+    for (const seg of segments) {
+      if (seg.state !== 'active') continue;
+      const speed = segmentSpeeds.get(seg.index);
+      if (typeof speed === 'number' && Number.isFinite(speed) && speed > 0) {
+        positiveSpeeds.push(speed);
+      }
+    }
+  }
+  const medianSpeed = computeMedian(positiveSpeeds);
 
   for (const seg of segments) {
     if (seg.state !== 'active') continue;
     const total = seg.end - seg.start + 1;
     const remaining = total - seg.downloaded;
-    if (remaining >= threshold && remaining > bestRemaining) {
+    if (remaining < threshold) continue;
+
+    let score = remaining;
+    if (medianSpeed > 0 && segmentSpeeds) {
+      const rawSpeed = segmentSpeeds.get(seg.index);
+      // Use medianSpeed for warm-up segments without a sample so brand-new segments
+      // aren't misclassified as infinitely slow.
+      const effectiveSpeed =
+        typeof rawSpeed === 'number' && Number.isFinite(rawSpeed) && rawSpeed > 0
+          ? rawSpeed
+          : medianSpeed;
+      score = remaining / Math.max(effectiveSpeed, 1);
+    }
+
+    if (score > bestScore || (score === bestScore && remaining > bestRemaining)) {
       best = seg;
       bestRemaining = remaining;
+      bestScore = score;
     }
   }
 
@@ -86,8 +129,16 @@ export function stealSegment(
     return null;
   }
 
+  const bestSpeed = segmentSpeeds?.get(best.index);
+  const isMarkedlySlow =
+    typeof bestSpeed === 'number' &&
+    Number.isFinite(bestSpeed) &&
+    bestSpeed > 0 &&
+    medianSpeed >= SLOW_SEGMENT_MEDIAN_FLOOR_BPS &&
+    bestSpeed < medianSpeed * 0.35;
+  const keepFraction = isMarkedlySlow ? 0.25 : 0.5;
   const currentPos = best.start + best.downloaded;
-  const splitOffset = currentPos + Math.floor(bestRemaining / 2);
+  const splitOffset = currentPos + Math.max(1, Math.floor(bestRemaining * keepFraction));
 
   if (splitOffset <= currentPos || splitOffset > best.end) {
     return null;

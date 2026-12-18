@@ -1,4 +1,4 @@
-import { clamp } from '../../shared/format';
+import { clamp, MAX_DOWNLOAD_THREADS } from '../../shared/format';
 import type {
   AbdmConfig,
   AppConfig,
@@ -94,7 +94,7 @@ function normalizeConfig(raw: unknown, base: AppConfig): AppConfig {
 
   const defaultThreads =
     typeof raw.defaultThreads === 'number'
-      ? clamp(Math.round(raw.defaultThreads), 1, 16)
+      ? clamp(Math.round(raw.defaultThreads), 1, MAX_DOWNLOAD_THREADS)
       : base.defaultThreads;
 
   const maxConcurrentTasks =
@@ -116,6 +116,10 @@ function normalizeConfig(raw: unknown, base: AppConfig): AppConfig {
     typeof raw.autoInterceptScriptDownload === 'boolean'
       ? raw.autoInterceptScriptDownload
       : base.autoInterceptScriptDownload;
+  const adaptiveConcurrency =
+    typeof raw.adaptiveConcurrency === 'boolean'
+      ? raw.adaptiveConcurrency
+      : base.adaptiveConcurrency;
 
   const rawExternal = isRecord(raw.external) ? raw.external : {};
 
@@ -125,8 +129,11 @@ function normalizeConfig(raw: unknown, base: AppConfig): AppConfig {
     maxConcurrentTasks,
     speedLimitBps,
     theme,
+    downloadDensity: raw.downloadDensity === 'standard' || raw.downloadDensity === 'compact'
+      ? raw.downloadDensity : base.downloadDensity,
     minimizeToTray,
     autoInterceptScriptDownload,
+    adaptiveConcurrency,
     external: {
       aria2: normalizeAria2List(rawExternal.aria2, base.external.aria2),
       bitcomet: normalizeBitComet(rawExternal.bitcomet, base.external.bitcomet),
@@ -143,8 +150,10 @@ export function createDefaultConfig(defaultDownloadDir: string): AppConfig {
     maxConcurrentTasks: 3,
     speedLimitBps: 0,
     theme: 'light',
+    downloadDensity: 'standard',
     minimizeToTray: false,
     autoInterceptScriptDownload: true,
+    adaptiveConcurrency: true,
     external: {
       aria2: [
         {

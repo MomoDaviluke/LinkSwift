@@ -1,7 +1,8 @@
+import { DownloadLog } from './download-log';
 import { randomUUID } from 'node:crypto';
 import { unlink } from 'node:fs/promises';
 import { join } from 'node:path';
-import { clamp, sanitizeFilename } from '../../shared/format';
+import { clamp, MAX_DOWNLOAD_THREADS, sanitizeFilename } from '../../shared/format';
 import type {
   DownloadStatus,
   DownloadTaskSnapshot,
@@ -11,29 +12,28 @@ import type {
   UpdateTaskUrlInput
 } from '../../shared/types';
 import { AtomicJsonWriter, readJsonSafe } from '../store/atomic-json';
-import { extractFilenameFromUrl, validateHttpUrl } from './probe';
+import type { LinkTrace } from '../pan/link-diagnostics';
+import type { DownloadManagerSettingsPatch, IDownloadEngine, LinkOutcome } from './engine-interface';
+import { destroyDownloadAgents, extractFilenameFromUrl, validateHttpUrl } from './probe';
 import { TokenBucketRateLimiter } from './rate-limiter';
 import { getTaskMetaPath, getTaskPartPath, TaskRunner } from './task-runner';
 
+export type { DownloadManagerSettingsPatch } from './engine-interface';
+
 export interface DownloadManagerOptions {
   stateFilePath: string;
+  logDir?: string;
   defaultDownloadDir: string;
   defaultThreads: number;
   maxConcurrentTasks: number;
   speedLimitBps: number;
+  adaptiveConcurrency?: boolean;
   minChunkBytes?: number;
   minSplitRemaining?: number;
   maxRetries?: number;
   baseRetryDelayMs?: number;
   telemetryIntervalMs?: number;
   onTelemetry?: (payload: DownloadTelemetryPayload) => void;
-}
-
-export interface DownloadManagerSettingsPatch {
-  defaultDownloadDir?: string;
-  defaultThreads?: number;
-  maxConcurrentTasks?: number;
-  speedLimitBps?: number;
 }
 
 const VALID_STATUSES = new Set<DownloadStatus>([
@@ -66,7 +66,7 @@ function normalizeThreads(value: unknown, fallback: number): number {
   if (typeof value !== 'number' || !Number.isFinite(value)) {
     return fallback;
   }
-  return clamp(Math.floor(value), 1, 16);
+  return clamp(Math.floor(value), 1, MAX_DOWNLOAD_THREADS);
 }
 
 function sanitizeHeaders(raw: unknown): Record<string, string> {
@@ -115,15 +115,40 @@ function sanitizeSegments(raw: unknown): SegmentProgress[] {
   return out;
 }
 
+const MAX_MIRROR_URLS = 16;
+
+function normalizeMirrorUrls(raw?: unknown): string[] | undefined {
+  if (!Array.isArray(raw)) {
+    return undefined;
+  }
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const item of raw) {
+    if (typeof item !== 'string') continue;
+    const trimmed = item.trim();
+    if (!trimmed || seen.has(trimmed)) continue;
+    try {
+      validateHttpUrl(trimmed);
+    } catch {
+      continue;
+    }
+    seen.add(trimmed);
+    out.push(trimmed);
+    if (out.length >= MAX_MIRROR_URLS) break;
+  }
+  return out.length > 0 ? out : undefined;
+}
+
 function cloneTask(task: DownloadTaskSnapshot): DownloadTaskSnapshot {
   return {
     ...task,
     headers: sanitizeHeaders(task.headers),
+    mirrorUrls: Array.isArray(task.mirrorUrls) ? [...task.mirrorUrls] : undefined,
     segments: Array.isArray(task.segments) ? task.segments.map((seg) => ({ ...seg })) : []
   };
 }
 
-export class DownloadManager {
+export class DownloadManager implements IDownloadEngine {
   private readonly stateWriter: AtomicJsonWriter;
   private readonly rateLimiter: TokenBucketRateLimiter;
   private readonly minChunkBytes?: number;
@@ -136,6 +161,7 @@ export class DownloadManager {
   private defaultDownloadDir: string;
   private defaultThreads: number;
   private maxConcurrentTasks: number;
+  private adaptiveConcurrency: boolean;
 
   private readonly tasks = new Map<string, DownloadTaskSnapshot>();
   private readonly preferSuggestedById = new Map<string, boolean>();
@@ -147,11 +173,15 @@ export class DownloadManager {
   private pausingAll = false;
   private shuttingDown = false;
 
+  readonly log?: DownloadLog;
+
   constructor(options: DownloadManagerOptions) {
+    if (options.logDir) this.log = new DownloadLog(options.logDir);
     this.stateWriter = new AtomicJsonWriter(options.stateFilePath);
     this.defaultDownloadDir = options.defaultDownloadDir;
     this.defaultThreads = normalizeThreads(options.defaultThreads, 8);
     this.maxConcurrentTasks = normalizeMaxConcurrent(options.maxConcurrentTasks, 2);
+    this.adaptiveConcurrency = options.adaptiveConcurrency ?? true;
     this.rateLimiter = new TokenBucketRateLimiter(
       typeof options.speedLimitBps === 'number' && Number.isFinite(options.speedLimitBps)
         ? options.speedLimitBps
@@ -175,7 +205,11 @@ export class DownloadManager {
     this.loadPersistedTasks(options.stateFilePath);
   }
 
-  async enqueue(input: EnqueueDownloadInput): Promise<DownloadTaskSnapshot> {
+  async enqueue(
+    input: EnqueueDownloadInput,
+    source: 'direct' | 'script' | 'browser' = 'direct',
+    operation?: string
+  ): Promise<DownloadTaskSnapshot> {
     if (this.shuttingDown) {
       throw new Error('DownloadManager is shutting down');
     }
@@ -188,6 +222,7 @@ export class DownloadManager {
     const rawName = explicitFilename || extractFilenameFromUrl(input.url) || 'download';
     const filename = sanitizeFilename(rawName, 'download');
     const threads = normalizeThreads(input.threads, this.defaultThreads);
+    const mirrorUrls = normalizeMirrorUrls(input.mirrorUrls);
     const totalBytes =
       typeof input.size === 'number' && Number.isFinite(input.size) && input.size >= 0
         ? Math.floor(input.size)
@@ -196,11 +231,13 @@ export class DownloadManager {
     const snapshot: DownloadTaskSnapshot = {
       id,
       url: input.url,
+      source,
       filename,
       saveDir,
       targetPath: join(saveDir, filename),
       headers: sanitizeHeaders(input.headers),
       panId: input.panId,
+      ...(mirrorUrls ? { mirrorUrls } : {}),
       status: 'queued',
       totalBytes,
       downloadedBytes: 0,
@@ -214,6 +251,7 @@ export class DownloadManager {
     };
 
     this.tasks.set(id, snapshot);
+    this.log?.write(snapshot, 'queued', { source, operation, limitBps: this.rateLimiter.getLimit() });
     this.preferSuggestedById.set(id, !explicitFilename);
     this.queue.push(id);
 
@@ -337,6 +375,9 @@ export class DownloadManager {
       if (input.headers !== undefined) {
         current.headers = sanitizeHeaders(input.headers);
       }
+      if (input.mirrorUrls !== undefined) {
+        current.mirrorUrls = normalizeMirrorUrls(input.mirrorUrls);
+      }
       current.errorMessage = undefined;
       current.status = 'queued';
       current.speedBps = 0;
@@ -388,6 +429,7 @@ export class DownloadManager {
 
       await this.cleanupTempFiles(task);
       task.status = 'canceled';
+      this.log?.write(task, task.status);
       task.speedBps = 0;
       task.etaSeconds = null;
       task.updatedAt = Date.now();
@@ -475,7 +517,14 @@ export class DownloadManager {
     ) {
       this.rateLimiter.setLimit(settings.speedLimitBps);
     }
+    if (typeof settings.adaptiveConcurrency === 'boolean') {
+      this.adaptiveConcurrency = settings.adaptiveConcurrency;
+    }
     this.schedule();
+  }
+
+  logLink(trace: LinkTrace, outcome: LinkOutcome): void {
+    this.log?.link(trace, outcome);
   }
 
   async pauseAll(): Promise<void> {
@@ -499,8 +548,10 @@ export class DownloadManager {
     this.stopTelemetryTimer();
     await this.pauseAllTasksInternal();
     this.stopTelemetryTimer();
+    destroyDownloadAgents();
     await this.stateWriter.write(this.list());
     await this.stateWriter.flush();
+    await this.log?.flush();
   }
 
   private async pauseAllTasksInternal(): Promise<void> {
@@ -543,6 +594,7 @@ export class DownloadManager {
     }
 
     task.status = 'paused';
+    this.log?.write(task, task.status);
     task.speedBps = 0;
     task.etaSeconds = null;
     task.updatedAt = Date.now();
@@ -605,6 +657,7 @@ export class DownloadManager {
 
       const segments = sanitizeSegments(rec.segments);
       const headers = sanitizeHeaders(rec.headers);
+      const mirrorUrls = normalizeMirrorUrls(rec.mirrorUrls);
       const totalBytes =
         typeof rec.totalBytes === 'number' && Number.isFinite(rec.totalBytes)
           ? Math.floor(rec.totalBytes)
@@ -635,6 +688,8 @@ export class DownloadManager {
         targetPath,
         headers,
         panId: typeof rec.panId === 'string' ? (rec.panId as DownloadTaskSnapshot['panId']) : undefined,
+        source: rec.source === 'script' || rec.source === 'direct' || rec.source === 'browser' ? rec.source : undefined,
+        ...(mirrorUrls ? { mirrorUrls } : {}),
         status: rawStatus,
         totalBytes,
         downloadedBytes,
@@ -693,8 +748,10 @@ export class DownloadManager {
       minSplitRemaining: this.minSplitRemaining,
       maxRetries: this.maxRetries,
       baseRetryDelayMs: this.baseRetryDelayMs,
+      adaptiveConcurrency: this.adaptiveConcurrency,
       preferSuggestedFilename: this.preferSuggestedById.get(id) ?? false,
       rateLimiter: this.rateLimiter,
+      log: this.log,
       onSnapshot: (snap) => {
         // Strict runner ownership check: ignore stale snapshots from superseded runners
         if (this.activeRunners.get(id) !== runner) return;
@@ -760,7 +817,7 @@ export class DownloadManager {
   private ensureTelemetryTimer(): void {
     if (this.telemetryTimer !== null || this.shuttingDown) return;
     this.telemetryTimer = setInterval(() => {
-      const payload = this.buildTelemetryPayload();
+      const payload = this.buildTelemetryPayload(true);
       this.onTelemetry?.(payload);
       if (payload.activeCount === 0 && this.activeRunners.size === 0) {
         this.stopTelemetryTimer();
@@ -784,8 +841,14 @@ export class DownloadManager {
     }
   }
 
-  private buildTelemetryPayload(): DownloadTelemetryPayload {
-    const tasks = this.list();
+  private buildTelemetryPayload(activeOnly = false): DownloadTelemetryPayload {
+    const tasks = activeOnly ? [] : this.list();
+    if (activeOnly) {
+      for (const id of this.activeRunners.keys()) {
+        const task = this.tasks.get(id);
+        if (task && ACTIVE_STATUSES.has(task.status)) tasks.push(cloneTask(task));
+      }
+    }
     let totalSpeedBps = 0;
     let activeCount = 0;
 
@@ -798,6 +861,7 @@ export class DownloadManager {
 
     return {
       tasks,
+      activeOnly,
       totalSpeedBps,
       activeCount,
       timestamp: Date.now()

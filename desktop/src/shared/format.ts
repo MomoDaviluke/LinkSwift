@@ -136,6 +136,8 @@ export function formatEta(seconds: number | null | undefined): string {
   return `${minutes}m ${String(secs).padStart(2, '0')}s`;
 }
 
+export const MAX_DOWNLOAD_THREADS = 64;
+
 export function clamp(value: number, min: number, max: number): number {
   if (min > max || Number.isNaN(value)) {
     return min;

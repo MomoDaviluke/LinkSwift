@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from 'react';
-import { Link2, Monitor, Moon, Settings, Sun } from 'lucide-react';
+import { Download, Link2, Monitor, Moon, Settings, Sun } from 'lucide-react';
 import { formatSpeed } from '../../shared/format';
 import { PANS } from '../../shared/pans';
 import type { PanId, PanViewState, ThemeMode } from '../../shared/types';
@@ -12,7 +12,6 @@ export interface SidebarProps {
   totalSpeedBps: number;
   activeCount: number;
   totalTaskCount: number;
-  speedHistory: number[];
   pulseTick: number;
   theme: ThemeMode;
   onSelectPan: (panId: PanId) => void;
@@ -23,36 +22,6 @@ export interface SidebarProps {
 }
 
 const ITEM_PITCH_PX = 38; // 36px height + 2px flex gap
-const SPARK_WIDTH = 180;
-const SPARK_HEIGHT = 22;
-
-function buildSparklinePaths(samples: number[]): {
-  linePath: string;
-  areaPath: string;
-  hasSignal: boolean;
-} {
-  const count = Math.max(2, samples.length);
-  const maxVal = Math.max(...samples, 0);
-  const hasSignal = maxVal > 0;
-  const ceiling = hasSignal ? maxVal * 1.12 : 1;
-  const stepX = SPARK_WIDTH / (count - 1);
-
-  const points = samples.map((val, idx) => {
-    const x = +(idx * stepX).toFixed(2);
-    const ratio = hasSignal ? Math.min(1, Math.max(0, val / ceiling)) : 0;
-    const y = +(SPARK_HEIGHT - 2.5 - ratio * (SPARK_HEIGHT - 5.5)).toFixed(2);
-    return { x, y };
-  });
-
-  const linePath = points
-    .map((pt, idx) => `${idx === 0 ? 'M' : 'L'}${pt.x} ${pt.y}`)
-    .join(' ');
-  const last = points[points.length - 1];
-  const areaPath = `${linePath} L${last.x} ${SPARK_HEIGHT} L0 ${SPARK_HEIGHT} Z`;
-
-  return { linePath, areaPath, hasSignal };
-}
-
 export function Sidebar({
   viewMode,
   activePanId,
@@ -60,7 +29,6 @@ export function Sidebar({
   totalSpeedBps,
   activeCount,
   totalTaskCount,
-  speedHistory,
   pulseTick,
   theme,
   onSelectPan,
@@ -88,14 +56,13 @@ export function Sidebar({
     [panStates]
   );
 
-  const spark = useMemo(() => buildSparklinePaths(speedHistory), [speedHistory]);
 
   const themeMeta =
     theme === 'dark'
-      ? { icon: Moon, label: '暗黑', title: '当前：曜石暗黑（点击切换跟随系统）' }
+      ? { icon: Moon, label: '深色', title: '跟随系统主题' }
       : theme === 'system'
-        ? { icon: Monitor, label: '自动', title: '当前：跟随系统（点击切换 2A 温润白瓷）' }
-        : { icon: Sun, label: '白瓷', title: '当前：2A 温润白瓷（点击切换曜石暗黑）' };
+        ? { icon: Monitor, label: '自动', title: '切换至浅色主题' }
+        : { icon: Sun, label: '浅色', title: '切换至深色主题' };
 
   const ThemeIcon = themeMeta.icon;
   const isEngineBusy = activeCount > 0 || totalSpeedBps > 0;
@@ -126,7 +93,7 @@ export function Sidebar({
         </div>
         <div className="brand-meta">
           <div className="brand-name">LinkSwift</div>
-          <div className="brand-sub">Desktop</div>
+          <div className="brand-sub">下载管理器</div>
         </div>
       </div>
 
@@ -137,9 +104,21 @@ export function Sidebar({
         title="粘贴网盘分享口令或直链 (Ctrl+K)"
       >
         <Link2 size={13} strokeWidth={2.1} />
-        <span className="quick-paste-text">粘贴分享或直链…</span>
+        <span className="quick-paste-text">粘贴链接</span>
         <kbd className="kbd">Ctrl K</kbd>
       </button>
+
+        <button
+          type="button"
+          className={`engine-pill${viewMode === 'downloads' ? ' active-card' : ''}${pulsing ? ' pulse' : ''}`}
+          onClick={onOpenDownloads}
+          aria-label="打开下载中心"
+          title="打开下载中心"
+        >
+          <Download size={17}/>
+          <span>下载中心</span>
+          <strong>{viewMode !== 'downloads' && isEngineBusy ? formatSpeed(totalSpeedBps) : totalTaskCount}</strong>
+        </button>
 
       <div className="sec-cap">
         <span>网盘工作区</span>
@@ -162,9 +141,10 @@ export function Sidebar({
               <button
                 key={pan.id}
                 type="button"
+                aria-label={pan.name}
                 className={`d-item${isActive ? ' active' : ''}`}
                 onClick={() => onSelectPan(pan.id)}
-                title={`${pan.name}${loggedIn ? ' · 已登录' : ''}`}
+                title={`${pan.name}${loggedIn ? ' · 检测到登录标记' : ''}`}
               >
                 <span
                   className="d-badge"
@@ -172,20 +152,12 @@ export function Sidebar({
                     backgroundColor: `${pan.accentColor}1c`
                   }}
                 >
-                  <span
-                    style={{
-                      width: 8,
-                      height: 8,
-                      borderRadius: '50%',
-                      backgroundColor: pan.accentColor,
-                      boxShadow: `0 0 0 2px ${pan.accentColor}26`
-                    }}
-                  />
+                  <b style={{ color: pan.accentColor }}>{pan.shortName.slice(0, 1)}</b>
                 </span>
                 <span className="d-name">{pan.name}</span>
                 <span
                   className={`d-live${loggedIn ? '' : ' idle'}`}
-                  title={loggedIn ? '已登录' : '未登录'}
+                  title={loggedIn ? '检测到登录标记' : '登录待确认'}
                 />
               </button>
             );
@@ -194,61 +166,6 @@ export function Sidebar({
       </div>
 
       <div className="side-bottom">
-        <button
-          type="button"
-          className={`engine-pill${viewMode === 'downloads' ? ' active-card' : ''}${pulsing ? ' pulse' : ''}`}
-          onClick={onOpenDownloads}
-          title="打开下载中心"
-        >
-          <div className="eng-top">
-            <span className={`eng-dot${isEngineBusy ? ' is-active' : ''}`}>
-              <i />
-              高速引擎
-            </span>
-            <span className={`eng-count-pill${activeCount > 0 ? '' : ' idle'}`}>
-              {activeCount > 0 ? `${activeCount} 活跃` : '待命'}
-            </span>
-          </div>
-
-          <div className="eng-num">
-            {isEngineBusy ? (
-              <>
-                <strong>{formatSpeed(totalSpeedBps)}</strong>
-                <span>下载中心 →</span>
-              </>
-            ) : (
-              <>
-                <strong className="idle-text">下载中心</strong>
-                <span>{totalTaskCount > 0 ? `${totalTaskCount} 条任务` : '0 活跃'}</span>
-              </>
-            )}
-          </div>
-
-          <svg
-            className="eng-spark"
-            viewBox={`0 0 ${SPARK_WIDTH} ${SPARK_HEIGHT}`}
-            preserveAspectRatio="none"
-            aria-hidden="true"
-          >
-            <defs>
-              <linearGradient id="linkswift-spark-fill" x1="0" y1="0" x2="0" y2="1">
-                <stop offset="0%" stopColor="var(--spark-fill-top)" />
-                <stop offset="100%" stopColor="var(--spark-fill-bottom)" />
-              </linearGradient>
-            </defs>
-            {spark.hasSignal && <path d={spark.areaPath} fill="url(#linkswift-spark-fill)" />}
-            <path
-              d={spark.linePath}
-              fill="none"
-              stroke="var(--spark-stroke)"
-              strokeWidth={spark.hasSignal ? 1.6 : 1.1}
-              strokeOpacity={spark.hasSignal ? 0.95 : 0.28}
-              strokeLinecap="round"
-              strokeLinejoin="round"
-            />
-          </svg>
-        </button>
-
         <div className="side-utils">
           <button
             type="button"

@@ -514,6 +514,7 @@ export function buildInjectionBundle(
       data: __normalizeXhrData(opts?.data),
       responseType,
       timeout: typeof opts?.timeout === 'number' && Number.isFinite(opts.timeout) ? opts.timeout : undefined,
+      linkTrace: opts?.linkTrace,
       anonymous: opts?.anonymous === true
     };
 
@@ -729,6 +730,7 @@ export function buildInjectionBundle(
             filename: extra && extra.name ? String(extra.name) : undefined,
             size: sizeNum,
             headers: cleanHeaders,
+            linkTrace: extra?.linkTrace,
             panId: __PAN_ID__ || undefined
           }).then((initialSnap) => {
             taskId = initialSnap.id;

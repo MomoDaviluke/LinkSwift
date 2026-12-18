@@ -1,6 +1,7 @@
-import { useEffect, useMemo, useState } from 'react';
+import { SpeedTrend } from './SpeedTrend';
+import { memo, useCallback, useEffect, useMemo, useState } from 'react';
 import {
-  Check,
+  Check, ChevronDown, FileText, List, Rows3, Search, ArrowDownToLine,
   Copy,
   Download,
   ExternalLink,
@@ -15,9 +16,16 @@ import {
   Trash2,
   X
 } from 'lucide-react';
-import { clamp, formatBytes, formatEta, formatSpeed, sanitizeFilename } from '../../shared/format';
+import {
+  clamp,
+  formatBytes,
+  formatEta,
+  formatSpeed,
+  MAX_DOWNLOAD_THREADS,
+  sanitizeFilename
+} from '../../shared/format';
 import { getPanMeta, isHttpUrl } from '../../shared/pans';
-import { downloadIssueText, renewalCode } from '../downloadFeedback';
+import { downloadIssueText, formatGigabitDiagnostics, renewalCode } from '../downloadFeedback';
 import type {
   AppConfig,
   CommandFormat,
@@ -31,9 +39,11 @@ import type {
 
 export interface DownloadCenterProps {
   config: AppConfig | null;
+  onDensity: (value: AppConfig['downloadDensity']) => void;
+  onOpenLogs: () => void;
   tasks: DownloadTaskSnapshot[];
   totalSpeedBps: number;
-  activeCount: number;
+  speedHistory: number[];
   onEnqueueDownload: (input: EnqueueDownloadInput) => Promise<DownloadTaskSnapshot | null>;
   onPause: (id: string) => void;
   onResume: (id: string) => void;
@@ -54,7 +64,7 @@ export interface DownloadCenterProps {
   onReturnToPan: () => void;
 }
 
-type FilterKey = 'all' | 'active' | 'completed' | 'issue';
+type FilterKey = 'all' | 'active' | 'paused' | 'completed' | 'issue';
 type MenuKind = 'push' | 'copy' | 'delete';
 
 const EXTERNAL_TARGETS: ReadonlyArray<{ target: ExternalPushTarget; label: string }> = [
@@ -75,7 +85,6 @@ function isActiveGroup(status: DownloadStatus): boolean {
     status === 'queued' ||
     status === 'probing' ||
     status === 'downloading' ||
-    status === 'paused' ||
     status === 'merging'
   );
 }
@@ -124,10 +133,10 @@ function deriveFilenameFromUrl(rawUrl: string): string {
 }
 
 export function DownloadCenter({
-  config,
+  config, onDensity, onOpenLogs,
   tasks,
   totalSpeedBps,
-  activeCount,
+  speedHistory,
   onEnqueueDownload,
   onPause,
   onResume,
@@ -149,7 +158,10 @@ export function DownloadCenter({
   const [newThreads, setNewThreads] = useState<number>(config?.defaultThreads ?? 8);
   const [submitting, setSubmitting] = useState(false);
 
-  const [openMenu, setOpenMenu] = useState<{ taskId: string; kind: MenuKind } | null>(null);
+  const [query, setQuery] = useState('');
+  const [expanded, setExpanded] = useState<string | null>(null);
+  const density = config?.downloadDensity ?? 'standard';
+  const toggle = useCallback((id: string) => setExpanded(prev => prev === id ? null : id), []);
   const [renewUrls, setRenewUrls] = useState<Record<string, string>>({});
   const [renewBusyId, setRenewBusyId] = useState<string | null>(null);
 
@@ -159,31 +171,32 @@ export function DownloadCenter({
     }
   }, [config?.defaultThreads]);
 
-  useEffect(() => {
-    if (!openMenu) return;
-    const handleOutside = () => setOpenMenu(null);
-    window.addEventListener('click', handleOutside);
-    return () => window.removeEventListener('click', handleOutside);
-  }, [openMenu]);
+  const matches = useMemo(() => {
+    const term = query.trim().toLowerCase();
+    return term ? tasks.filter(t => t.filename.toLowerCase().includes(term)
+      || (t.panId ? getPanMeta(t.panId).name : '直链').toLowerCase().includes(term)) : tasks;
+  }, [tasks, query]);
 
   const counts = useMemo(() => {
-    let active = 0;
+    let active = 0, paused = 0;
     let completed = 0;
     let issue = 0;
-    for (const task of tasks) {
+    for (const task of matches) {
       if (isActiveGroup(task.status)) active += 1;
+      else if (task.status === 'paused') paused++;
       else if (task.status === 'completed') completed += 1;
       else if (isIssueGroup(task.status)) issue += 1;
     }
-    return { all: tasks.length, active, completed, issue };
-  }, [tasks]);
+    return { all: matches.length, active, paused, completed, issue };
+  }, [matches]);
 
   const filteredTasks = useMemo(() => {
-    if (filter === 'all') return tasks;
-    if (filter === 'active') return tasks.filter((t) => isActiveGroup(t.status));
-    if (filter === 'completed') return tasks.filter((t) => t.status === 'completed');
-    return tasks.filter((t) => isIssueGroup(t.status));
-  }, [tasks, filter]);
+    if (filter === 'all') return matches;
+    if (filter === 'active') return matches.filter((t) => isActiveGroup(t.status));
+    if (filter === 'paused') return matches.filter(t => t.status === 'paused');
+    if (filter === 'completed') return matches.filter((t) => t.status === 'completed');
+    return matches.filter((t) => isIssueGroup(t.status));
+  }, [matches, filter]);
 
   const trimmedNewUrl = newUrl.trim();
   const canSubmitNew = isHttpUrl(trimmedNewUrl) && !submitting;
@@ -192,7 +205,7 @@ export function DownloadCenter({
     if (!canSubmitNew) return;
     setSubmitting(true);
     try {
-      const threads = clamp(Math.round(newThreads || 8), 1, 16);
+      const threads = clamp(Math.round(newThreads || 8), 1, MAX_DOWNLOAD_THREADS);
       const created = await onEnqueueDownload({
         url: trimmedNewUrl,
         filename: newFilename.trim() || undefined,
@@ -202,6 +215,7 @@ export function DownloadCenter({
         setNewUrl('');
         setNewFilename('');
         setNewFormOpen(false);
+        setQuery('');
         setFilter('all');
       }
     } finally {
@@ -222,7 +236,7 @@ export function DownloadCenter({
     });
   };
 
-  const handleRenewSubmit = async (taskId: string) => {
+  const handleRenewSubmit = useCallback(async (taskId: string) => {
     const nextUrl = (renewUrls[taskId] || '').trim();
     if (!isHttpUrl(nextUrl) || renewBusyId === taskId) return;
     setRenewBusyId(taskId);
@@ -238,78 +252,40 @@ export function DownloadCenter({
     } finally {
       setRenewBusyId(null);
     }
-  };
-
-  const toggleMenu = (e: React.MouseEvent, taskId: string, kind: MenuKind) => {
-    e.stopPropagation();
-    setOpenMenu((prev) =>
-      prev && prev.taskId === taskId && prev.kind === kind ? null : { taskId, kind }
-    );
-  };
+  }, [renewBusyId, renewUrls, onUpdateUrl]);
 
   return (
-    <div className="scroll-view view-enter">
-      {/* KPI Summary Strip */}
-      <div className="kpi-grid">
-        <div className="kpi-card">
-          <div className="kpi-label">
-            <span>实时总速率</span>
-            <span className={`status-chip ${activeCount > 0 ? 'accent' : 'muted'}`}>
-              {activeCount > 0 ? `${activeCount} 并发` : '待命'}
-            </span>
-          </div>
-          <div className={`kpi-value${totalSpeedBps > 0 ? ' accent' : ''}`}>
-            {formatSpeed(totalSpeedBps)}
-          </div>
-          <div className="kpi-sub">
-            内置多线程分片引擎 · 默认 {config?.defaultThreads ?? 8} 线程
-          </div>
+    <section className="downloads view-enter" data-density={density} aria-label="下载中心">
+      <div className="download-tools">
+        <div className="total-speed" title="当前总下载速度">
+          <ArrowDownToLine size={20} />{formatSpeed(totalSpeedBps)}
         </div>
-
-        <div className="kpi-card">
-          <div className="kpi-label">
-            <span>队列概览</span>
-            <span className={`status-chip ${counts.issue > 0 ? 'warn' : 'ok'}`}>
-              {counts.issue > 0 ? `${counts.issue} 异常` : '运行平稳'}
-            </span>
-          </div>
-          <div className="kpi-value">
-            {counts.completed} / {counts.all}
-          </div>
-          <div className="kpi-sub">
-            已完成 {counts.completed} · 活跃/暂停 {counts.active} · 异常 {counts.issue}
-          </div>
+        <SpeedTrend samples={speedHistory}/>
+        <div className="density" role="group" aria-label="列表密度">
+          {(['standard', 'compact'] as const).map(mode => (
+            <button type="button" key={mode} data-density-option={mode}
+              aria-pressed={density === mode} disabled={!config} onClick={() => onDensity(mode)}>
+              {mode === 'standard' ? <Rows3 size={14}/> : <List size={14}/>}
+              {mode === 'standard' ? '标准' : '紧凑'}
+            </button>
+          ))}
         </div>
-
-        <div className="kpi-card">
-          <div className="kpi-label">
-            <span>默认保存目录</span>
-            {config?.downloadDir && (
-              <button
-                type="button"
-                className="btn-xs"
-                onClick={() => onOpenPath(config.downloadDir)}
-                title="打开默认下载目录"
-              >
-                <FolderOpen size={12} />
-                打开
-              </button>
-            )}
-          </div>
-          <div className="kpi-value path-val" title={config?.downloadDir || ''}>
-            {config?.downloadDir || '加载中…'}
-          </div>
-          <div className="kpi-sub">可在偏好设置中更改默认保存位置</div>
-        </div>
+          <button
+            type="button"
+            className={newFormOpen ? 'btn-soft active' : 'btn-cta'}
+            onClick={() => setNewFormOpen((v) => !v)}
+          >
+            {newFormOpen ? <X size={13} /> : <Plus size={13.5} />}
+            <span>{newFormOpen ? '收起表单' : '新建直链'}</span>
+          </button>
       </div>
-
-      {/* Filter & Toolbar */}
       <div className="toolbar-row">
         <div className="tabs-mini" role="tablist" aria-label="任务筛选">
           {(
             [
               { key: 'all', label: '全部', count: counts.all },
-              { key: 'active', label: '下载中', count: counts.active },
+              { key: 'active', label: '进行中', count: counts.active },
+              { key: 'paused', label: '已暂停', count: counts.paused },
               { key: 'completed', label: '已完成', count: counts.completed },
               { key: 'issue', label: '异常', count: counts.issue }
             ] as const
@@ -327,28 +303,12 @@ export function DownloadCenter({
             </button>
           ))}
         </div>
-
-        <div className="toolbar-actions">
-          <button
-            type="button"
-            className={newFormOpen ? 'btn-soft active' : 'btn-cta'}
-            onClick={() => setNewFormOpen((v) => !v)}
-          >
-            {newFormOpen ? <X size={13} /> : <Plus size={13.5} />}
-            <span>{newFormOpen ? '收起表单' : '新建直链'}</span>
-          </button>
-          <button
-            type="button"
-            className="btn-soft"
-            disabled={counts.completed === 0}
-            onClick={onClearCompleted}
-          >
-            <Trash2 size={13} />
-            <span>清空已完成</span>
-          </button>
-        </div>
+        <label className="task-search">
+          <Search size={15} />
+          <input type="search" aria-label="搜索任务" placeholder="搜索文件或网盘" value={query}
+            onChange={event => setQuery(event.target.value)} />
+        </label>
       </div>
-
       {/* Inline New Direct Link Form */}
       {newFormOpen && (
         <div className="new-task-panel">
@@ -394,16 +354,18 @@ export function DownloadCenter({
 
             <div className="field-group">
               <label className="field-label" htmlFor="ls-new-threads">
-                <span>分片线程 (1–16)</span>
+                <span>分片线程 (1–{MAX_DOWNLOAD_THREADS})</span>
               </label>
               <input
                 id="ls-new-threads"
                 type="number"
                 min={1}
-                max={16}
+                max={MAX_DOWNLOAD_THREADS}
                 className="text-input mono"
                 value={newThreads}
-                onChange={(e) => setNewThreads(clamp(Number(e.target.value) || 1, 1, 16))}
+                onChange={(e) =>
+                  setNewThreads(clamp(Number(e.target.value) || 1, 1, MAX_DOWNLOAD_THREADS))
+                }
               />
             </div>
           </div>
@@ -447,6 +409,7 @@ export function DownloadCenter({
         </div>
       )}
 
+      <div className="task-scroll">
       {/* Task Cards or Empty State */}
       {filteredTasks.length === 0 ? (
         <div className="empty-state">
@@ -459,7 +422,7 @@ export function DownloadCenter({
           <div className="empty-desc">
             {tasks.length === 0
               ? '在任意网盘页面点击 LinkSwift 直链下载，或按 Ctrl+K 粘贴分享口令 / HTTP 直链即可开始多线程高速下载。'
-              : '切换上方筛选标签可查看其他状态的下载任务。'}
+              : '试试其他关键词，或切换上方的状态筛选。'}
           </div>
           <div className="toolbar-actions" style={{ marginTop: 4 }}>
             <button
@@ -480,365 +443,375 @@ export function DownloadCenter({
         </div>
       ) : (
         <div className="task-list">
-          {filteredTasks.map((task) => {
-            const statusInfo = getStatusBadge(task.status, task.errorMessage);
-            const panMeta = task.panId ? getPanMeta(task.panId) : null;
-            const pct =
-              task.status === 'completed'
-                ? 100
-                : task.totalBytes > 0
-                  ? clamp((task.downloadedBytes / task.totalBytes) * 100, 0, 100)
-                  : 0;
-            const pctText =
-              task.totalBytes > 0 || task.status === 'completed' ? `${pct.toFixed(1)}%` : '--';
-
-            const cardClass = [
-              'task-card',
-              task.status === 'paused' ? 'is-paused' : '',
-              task.status === 'completed' ? 'is-completed' : '',
-              task.status === 'error' ? 'is-error' : '',
-              task.status === 'expired' ? 'is-expired' : ''
-            ]
-              .filter(Boolean)
-              .join(' ');
-
-            const barClass = [
-              'bar-in',
-              task.status === 'downloading' ||
-              task.status === 'probing' ||
-              task.status === 'merging'
-                ? 'is-active'
-                : '',
-              task.status === 'completed' ? 'is-completed' : '',
-              task.status === 'expired' ? 'is-warn' : '',
-              task.status === 'error' ? 'is-danger' : ''
-            ]
-              .filter(Boolean)
-              .join(' ');
-
-            const effectiveUrl = task.finalUrl || task.url;
-            const renewValue = renewUrls[task.id] ?? '';
-            const isPushOpen = openMenu?.taskId === task.id && openMenu.kind === 'push';
-            const isCopyOpen = openMenu?.taskId === task.id && openMenu.kind === 'copy';
-            const isDeleteOpen = openMenu?.taskId === task.id && openMenu.kind === 'delete';
-
-            return (
-              <article key={task.id} className={cardClass}>
-                <div className="task-top">
-                  <div className="task-title-wrap">
-                    <span
-                      className="d-badge"
-                      style={{
-                        backgroundColor: panMeta
-                          ? `${panMeta.accentColor}1c`
-                          : 'var(--accent-soft)',
-                        color: panMeta ? panMeta.accentColor : 'var(--accent-ink)'
-                      }}
-                      title={panMeta ? `来源：${panMeta.name}` : '直链任务'}
-                    >
-                      {panMeta ? (
-                        <span
-                          style={{
-                            width: 8,
-                            height: 8,
-                            borderRadius: '50%',
-                            backgroundColor: panMeta.accentColor
-                          }}
-                        />
-                      ) : (
-                        <Download size={12} strokeWidth={2.2} />
-                      )}
-                    </span>
-
-                    <div className="task-title-meta">
-                      <div className="task-filename" title={task.filename}>
-                        {task.filename}
-                      </div>
-                      <div className="task-submeta">
-                        <span className={`status-chip ${statusInfo.tone}`}>
-                          {statusInfo.label}
-                        </span>
-                        {panMeta && <span>{panMeta.name}</span>}
-                        <span>
-                          {task.totalBytes > 0
-                            ? `${formatBytes(task.downloadedBytes)} / ${formatBytes(task.totalBytes)}`
-                            : formatBytes(task.downloadedBytes)}
-                        </span>
-                        <span>
-                          {task.threads} 线程 · {task.supportsRange ? 'Range 并发' : '单流模式'}
-                        </span>
-                      </div>
-                    </div>
-                  </div>
-
-                  <div className="task-metrics">
-                    {task.status === 'downloading' && (
-                      <>
-                        <span className="task-speed">{formatSpeed(task.speedBps)}</span>
-                        <span>ETA {formatEta(task.etaSeconds)}</span>
-                      </>
-                    )}
-                    <span className="task-pct">{pctText}</span>
-                  </div>
-                </div>
-
-                {/* Primary Progress Bar */}
-                <div className="bar-bg">
-                  <div className={barClass} style={{ width: `${pct}%` }} />
-                </div>
-
-                {/* Multi-Thread Segment Visualization Grid */}
-                {task.segments.length > 0 && (
-                  <div
-                    className="seg-grid"
-                    style={{
-                      gridTemplateColumns: `repeat(${Math.min(task.segments.length, 16)}, minmax(0, 1fr))`
-                    }}
-                    aria-label={`多线程分片进度，共 ${task.segments.length} 个分片`}
-                  >
-                    {task.segments.map((seg) => {
-                      const segLength = Math.max(1, seg.end - seg.start + 1);
-                      const segPct =
-                        seg.state === 'done'
-                          ? 100
-                          : clamp((seg.downloaded / segLength) * 100, 0, 100);
-                      return (
-                        <div
-                          key={seg.index}
-                          className={`seg-cell state-${seg.state}`}
-                          title={`分片 #${seg.index + 1} · ${seg.state} · ${Math.round(segPct)}% (${formatBytes(seg.downloaded)} / ${formatBytes(segLength)})`}
-                        >
-                          <div className="seg-fill" style={{ width: `${segPct}%` }} />
-                        </div>
-                      );
-                    })}
-                  </div>
-                )}
-
-                {/* Error Notice */}
-                {task.status === 'error' && (
-                  <div className="task-callout error">
-                    <span>{downloadIssueText(task)}</span>
-                  </div>
-                )}
-
-                {/* Expired URL Renewal Inline Form */}
-                {task.status === 'expired' && (
-                  <div className="task-callout expired">
-                    <span>{downloadIssueText(task)}</span>
-                    <div className="renew-row">
-                      <input
-                        type="url"
-                        className="text-input mono"
-                        placeholder="粘贴新直链 URL 续传…"
-                        value={renewValue}
-                        onChange={(e) =>
-                          setRenewUrls((prev) => ({ ...prev, [task.id]: e.target.value }))
-                        }
-                        onKeyDown={(e) => {
-                          if (e.key === 'Enter') {
-                            void handleRenewSubmit(task.id);
-                          }
-                        }}
-                      />
-                      <button
-                        type="button"
-                        className="btn-cta"
-                        disabled={!isHttpUrl(renewValue) || renewBusyId === task.id}
-                        onClick={() => void handleRenewSubmit(task.id)}
-                      >
-                        <RefreshCw size={12.5} />
-                        <span>{renewBusyId === task.id ? '续传中…' : '更新直链续传'}</span>
-                      </button>
-                    </div>
-                  </div>
-                )}
-
-                {/* Task Action Strip */}
-                <div className="task-actions">
-                  <div className="task-actions-left">
-                    {(task.status === 'downloading' ||
-                      task.status === 'probing' ||
-                      task.status === 'queued') && (
-                      <button
-                        type="button"
-                        className="btn-xs"
-                        onClick={() => onPause(task.id)}
-                      >
-                        <Pause size={12} />
-                        暂停
-                      </button>
-                    )}
-
-                    {task.status === 'paused' && (
-                      <button
-                        type="button"
-                        className="btn-xs accent"
-                        onClick={() => onResume(task.id)}
-                      >
-                        <Play size={12} />
-                        继续
-                      </button>
-                    )}
-
-                    {(task.status === 'error' || task.status === 'canceled') && (
-                      <button
-                        type="button"
-                        className="btn-xs accent"
-                        onClick={() => onRetry(task.id)}
-                      >
-                        <RotateCcw size={12} />
-                        重试
-                      </button>
-                    )}
-
-                    {task.status === 'completed' ? (
-                      <>
-                        <button
-                          type="button"
-                          className="btn-xs accent"
-                          onClick={() => onOpenPath(task.targetPath)}
-                        >
-                          <ExternalLink size={12} />
-                          打开文件
-                        </button>
-                        <button
-                          type="button"
-                          className="btn-xs"
-                          onClick={() => onShowInFolder(task.targetPath)}
-                        >
-                          <FolderOpen size={12} />
-                          所在目录
-                        </button>
-                      </>
-                    ) : (
-                      <button
-                        type="button"
-                        className="btn-xs"
-                        onClick={() => onOpenPath(task.saveDir)}
-                      >
-                        <FolderOpen size={12} />
-                        打开目录
-                      </button>
-                    )}
-                  </div>
-
-                  <div className="task-actions-right">
-                    {/* External Push Menu */}
-                    <div className="dropdown-wrap">
-                      <button
-                        type="button"
-                        className="btn-xs"
-                        onClick={(e) => toggleMenu(e, task.id, 'push')}
-                      >
-                        <Send size={11.5} />
-                        推送外部
-                      </button>
-                      {isPushOpen && (
-                        <div className="dropdown-menu" onClick={(e) => e.stopPropagation()}>
-                          {EXTERNAL_TARGETS.map((item) => (
-                            <button
-                              key={item.target}
-                              type="button"
-                              className="dropdown-item"
-                              onClick={() => {
-                                setOpenMenu(null);
-                                void onPushExternal({
-                                  target: item.target,
-                                  url: effectiveUrl,
-                                  filename: task.filename,
-                                  headers: task.headers,
-                                  dir: task.saveDir
-                                });
-                              }}
-                            >
-                              <span>推送到 {item.label}</span>
-                              <Send size={12} />
-                            </button>
-                          ))}
-                        </div>
-                      )}
-                    </div>
-
-                    {/* Copy Command Menu */}
-                    <div className="dropdown-wrap">
-                      <button
-                        type="button"
-                        className="btn-xs"
-                        onClick={(e) => toggleMenu(e, task.id, 'copy')}
-                      >
-                        <Terminal size={11.5} />
-                        复制命令
-                      </button>
-                      {isCopyOpen && (
-                        <div className="dropdown-menu" onClick={(e) => e.stopPropagation()}>
-                          {COMMAND_FORMATS.map((item) => (
-                            <button
-                              key={item.format}
-                              type="button"
-                              className="dropdown-item"
-                              onClick={() => {
-                                setOpenMenu(null);
-                                onCopyCommand(
-                                  item.format,
-                                  effectiveUrl,
-                                  task.filename,
-                                  task.headers
-                                );
-                              }}
-                            >
-                              <span>{item.label}</span>
-                              <Copy size={12} />
-                            </button>
-                          ))}
-                        </div>
-                      )}
-                    </div>
-
-                    {/* Delete Menu */}
-                    <div className="dropdown-wrap">
-                      <button
-                        type="button"
-                        className="btn-xs danger"
-                        onClick={(e) => toggleMenu(e, task.id, 'delete')}
-                      >
-                        <Trash2 size={11.5} />
-                        删除
-                      </button>
-                      {isDeleteOpen && (
-                        <div className="dropdown-menu" onClick={(e) => e.stopPropagation()}>
-                          <button
-                            type="button"
-                            className="dropdown-item"
-                            onClick={() => {
-                              setOpenMenu(null);
-                              onRemove(task.id, false);
-                            }}
-                          >
-                            <span>仅移除任务记录</span>
-                            <Check size={12} />
-                          </button>
-                          <button
-                            type="button"
-                            className="dropdown-item danger"
-                            onClick={() => {
-                              setOpenMenu(null);
-                              onRemove(task.id, true);
-                            }}
-                          >
-                            <span>删除记录并删文件</span>
-                            <Trash2 size={12} />
-                          </button>
-                        </div>
-                      )}
-                    </div>
-                  </div>
-                </div>
-              </article>
-            );
-          })}
+          <div className="task-grid task-head">
+            <span>文件 / 来源</span><span>进度</span><span>速度</span><span>剩余时间</span><span>操作</span>
+          </div>
+          {filteredTasks.map(task => (
+            <TaskRow key={task.id} task={task} expanded={expanded === task.id} toggle={toggle}
+              onPause={onPause} onResume={onResume} onRetry={onRetry} onRemove={onRemove}
+              onCopyCommand={onCopyCommand} onPushExternal={onPushExternal}
+              onOpenPath={onOpenPath} onShowInFolder={onShowInFolder}
+              renewValue={renewUrls[task.id] ?? ''} setRenewUrls={setRenewUrls}
+              renewBusy={renewBusyId === task.id} handleRenewSubmit={handleRenewSubmit} />
+          ))}
         </div>
       )}
-    </div>
+      </div>
+      <footer className="download-footer">
+        <span>{filteredTasks.length} 项</span>
+        <button className="btn-xs" title={config?.downloadDir} disabled={!config}
+          onClick={() => config && onOpenPath(config.downloadDir)}><FolderOpen size={14}/>保存目录</button>
+        <button className="btn-xs" onClick={onOpenLogs}><FileText size={14}/>下载日志</button>
+          <button
+            type="button"
+            className="btn-soft"
+            disabled={!tasks.some(t => t.status === 'completed')}
+            onClick={onClearCompleted}
+          >
+            <Trash2 size={13} />
+            <span>清空全部已完成记录</span>
+          </button>
+      </footer>
+    </section>
   );
 }
+
+type TaskRowProps = Pick<DownloadCenterProps, 'onPause' | 'onResume' | 'onRetry' | 'onRemove' |
+  'onCopyCommand' | 'onPushExternal' | 'onOpenPath' | 'onShowInFolder'> & {
+  task: DownloadTaskSnapshot;
+  expanded: boolean;
+  toggle: (id: string) => void;
+  renewValue: string;
+  setRenewUrls: React.Dispatch<React.SetStateAction<Record<string, string>>>;
+  renewBusy: boolean;
+  handleRenewSubmit: (id: string) => void;
+};
+
+const TaskRow = memo(function TaskRow({
+  task, expanded, toggle, onPause, onResume, onRetry, onRemove, onCopyCommand,
+  onPushExternal, onOpenPath, onShowInFolder, renewValue, setRenewUrls, renewBusy, handleRenewSubmit
+}: TaskRowProps) {
+  const [openMenu, setOpenMenu] = useState<MenuKind | null>(null);
+  useEffect(() => {
+    if (!openMenu) return;
+    if (!expanded) { setOpenMenu(null); return; }
+    const close = (e: PointerEvent) => {
+      if (!(e.target instanceof Element && e.target.closest('.dropdown-wrap'))) setOpenMenu(null);
+    };
+    document.addEventListener('pointerdown', close);
+    return () => document.removeEventListener('pointerdown', close);
+  }, [expanded, openMenu]);
+  const toggleMenu = (kind: MenuKind) => setOpenMenu(prev => prev === kind ? null : kind);
+  const statusInfo = getStatusBadge(task.status, task.errorMessage);
+  const panMeta = task.panId ? getPanMeta(task.panId) : null;
+  const pct =
+    task.status === 'completed'
+      ? 100
+      : task.totalBytes > 0
+        ? clamp((task.downloadedBytes / task.totalBytes) * 100, 0, 100)
+        : 0;
+  const pctText =
+    task.totalBytes > 0 || task.status === 'completed' ? `${pct.toFixed(1)}%` : '--';
+
+  const effectiveUrl = task.finalUrl || task.url;
+  const size = formatBytes(task.downloadedBytes) +
+    (task.totalBytes > 0 ? ' / ' + formatBytes(task.totalBytes) : '');
+  const ext = task.filename.lastIndexOf('.');
+  const eta = task.status === 'downloading' ? formatEta(task.etaSeconds).replace('h ', '时').replace('m ', '分').replace('m','分').replace('s','秒') : '—';
+  const gigabit = formatGigabitDiagnostics(task);
+  return (
+    <article className="task-card" data-status={task.status} data-expanded={expanded}>
+      <div className="task-grid task-line">
+        <button className="task-title-wrap" onClick={() => toggle(task.id)} aria-expanded={expanded}
+          title={task.filename}>
+          <span className="file-icon" style={{color: panMeta?.accentColor}}><FileText size={18}/></span>
+          <span className="task-title-meta">
+            <span className="task-filename">{ext > 0 && task.filename.length - ext <= 10 ? <><span>{task.filename.slice(0,ext)}</span><span>{task.filename.slice(ext)}</span></> : task.filename}</span>
+            <span className="task-submeta">
+              <span className={'status-chip ' + statusInfo.tone}>{statusInfo.label}</span>
+              <span>{panMeta?.name ?? '直链'}</span>
+            </span>
+          </span>
+        </button>
+        <div className="task-progress" title={size}>
+          <div className="progress-caption"><span>{size}</span><strong className="task-pct">{pctText}</strong></div>
+          <div className="bar-bg" role="progressbar" aria-label="下载进度"
+            aria-valuenow={pctText === '--' ? undefined : Math.round(pct)}>
+            <div className="bar-in" style={{transform: 'scaleX(' + pct / 100 + ')'}}/>
+          </div>
+        </div>
+        <div className="task-speed">
+          {task.status === 'downloading' ? formatSpeed(task.speedBps) : '—'}
+          {task.status === 'downloading' && <small>{eta}</small>}
+        </div>
+        <span className="task-eta">{eta}</span>
+        <div className="task-quick">
+          {(task.status === 'downloading' ||
+            task.status === 'probing' ||
+            task.status === 'queued') && (
+            <button
+              type="button"
+              className="btn-xs"
+              onClick={() => onPause(task.id)}
+            >
+              <Pause size={12} />
+              暂停
+            </button>
+          )}
+
+          {task.status === 'paused' && (
+            <button
+              type="button"
+              className="btn-xs accent"
+              onClick={() => onResume(task.id)}
+            >
+              <Play size={12} />
+              继续
+            </button>
+          )}
+
+          {(task.status === 'error' || task.status === 'canceled') && (
+            <button
+              type="button"
+              className="btn-xs accent"
+              onClick={() => onRetry(task.id)}
+            >
+              <RotateCcw size={12} />
+              重试
+            </button>
+          )}
+          {task.status === 'completed' && (
+            <button
+              type="button"
+              className="btn-xs accent"
+              onClick={() => onOpenPath(task.targetPath)}
+            >
+              <ExternalLink size={12} />
+              打开文件
+            </button>
+          )}
+          <button className="details-toggle" aria-label={expanded ? '收起详情' : '展开详情'}
+            title="任务详情和更多操作" aria-expanded={expanded} onClick={() => toggle(task.id)}>
+            <ChevronDown size={16}/>
+          </button>
+        </div>
+      </div>
+      {task.status === 'error' && (
+        <div className="task-callout error">
+          <span>{downloadIssueText(task)}</span>
+        </div>
+      )}
+
+      {/* Expired URL Renewal Inline Form */}
+      {task.status === 'expired' && (
+        <div className="task-callout expired">
+          <span>{downloadIssueText(task)}</span>
+          <div className="renew-row">
+            <input
+              type="url"
+              className="text-input mono"
+              placeholder="粘贴新直链 URL 续传…"
+              value={renewValue}
+              onChange={(e) =>
+                setRenewUrls((prev) => ({ ...prev, [task.id]: e.target.value }))
+              }
+              onKeyDown={(e) => {
+                if (e.key === 'Enter') {
+                  void handleRenewSubmit(task.id);
+                }
+              }}
+            />
+            <button
+              type="button"
+              className="btn-cta"
+              disabled={!isHttpUrl(renewValue) || renewBusy}
+              onClick={() => void handleRenewSubmit(task.id)}
+            >
+              <RefreshCw size={12.5} />
+              <span>{renewBusy ? '续传中…' : '更新直链续传'}</span>
+            </button>
+          </div>
+        </div>
+      )}
+      {expanded && (
+        <section className="transfer-details" onKeyDown={e => {
+          if (e.key === 'Escape') openMenu ? setOpenMenu(null) : toggle(task.id);
+        }}>
+          <div className="diagnostics">
+            <span>入口　{task.source === 'script' ? '脚本增强下载' : task.source === 'browser' ? '浏览器接管' : task.source === 'direct' ? '直链' : '未记录'}</span>
+            <span>线程上限　{task.threads}</span>
+            <span>{task.supportsRange ? '支持分片' : task.status === 'downloading' || task.status === 'completed' ? '单流模式' : '分片待确认'}</span>
+            <span>响应流　{task.liveStreams ?? '—'}</span>
+            <span title="上一采样周期内有数据传输的响应流">有数据传输　{task.transferCount ?? '暂无采样'}</span>
+            <span>本次重试　{task.retryCount ?? '—'}</span>
+            <span>目标并发　{gigabit.targetThreads}</span>
+            <span>边缘节点　{gigabit.endpointCount}</span>
+            <span>风控降档　{gigabit.throttleCount}</span>
+          </div>
+          {task.segments.length > 0 && (
+            <div
+              className="seg-grid"
+              style={{
+                gridTemplateColumns: `repeat(${Math.min(task.segments.length, 16)}, minmax(0, 1fr))`
+              }}
+              aria-label={`多线程分片进度，共 ${task.segments.length} 个分片`}
+            >
+              {task.segments.map((seg) => {
+                const segLength = Math.max(1, seg.end - seg.start + 1);
+                const segPct =
+                  seg.state === 'done'
+                    ? 100
+                    : clamp((seg.downloaded / segLength) * 100, 0, 100);
+                return (
+                  <div
+                    key={seg.index}
+                    className={`seg-cell state-${seg.state}`}
+                    title={`分片 #${seg.index + 1} · ${seg.state} · ${Math.round(segPct)}% (${formatBytes(seg.downloaded)} / ${formatBytes(segLength)})`}
+                  >
+                    <div className="seg-fill" style={{ transform: "scaleX(" + segPct / 100 + ")" }} />
+                  </div>
+                );
+              })}
+            </div>
+          )}
+          <div className="task-location">保存位置　{task.saveDir}</div>
+          <div className="task-location">任务编号　{task.id}</div>
+          <div className="task-actions">
+            <div className="task-actions-left">
+              {task.status === 'completed' ? (
+                <button
+                  type="button"
+                  className="btn-xs"
+                  onClick={() => onShowInFolder(task.targetPath)}
+                >
+                  <FolderOpen size={12} />
+                  所在目录
+                </button>
+            ) : (
+              <button
+                type="button"
+                className="btn-xs"
+                onClick={() => onOpenPath(task.saveDir)}
+              >
+                <FolderOpen size={12} />
+                打开目录
+              </button>
+            )}
+          </div>
+
+          <div className="task-actions-right">
+            {/* External Push Menu */}
+            <div className="dropdown-wrap">
+              <button
+                type="button"
+                className="btn-xs"
+                onClick={() => toggleMenu('push')}
+              >
+                <Send size={11.5} />
+                推送外部
+              </button>
+              {openMenu === 'push' && (
+                <div className="dropdown-menu" onClick={(e) => e.stopPropagation()}>
+                  {EXTERNAL_TARGETS.map((item) => (
+                    <button
+                      key={item.target}
+                      type="button"
+                      className="dropdown-item"
+                      onClick={() => {
+                        setOpenMenu(null);
+                        void onPushExternal({
+                          target: item.target,
+                          url: effectiveUrl,
+                          filename: task.filename,
+                          headers: task.headers,
+                          dir: task.saveDir
+                        });
+                      }}
+                    >
+                      <span>推送到 {item.label}</span>
+                      <Send size={12} />
+                    </button>
+                  ))}
+                </div>
+              )}
+            </div>
+
+            {/* Copy Command Menu */}
+            <div className="dropdown-wrap">
+              <button
+                type="button"
+                className="btn-xs"
+                onClick={() => toggleMenu('copy')}
+              >
+                <Terminal size={11.5} />
+                复制命令
+              </button>
+              {openMenu === 'copy' && (
+                <div className="dropdown-menu" onClick={(e) => e.stopPropagation()}>
+                  {COMMAND_FORMATS.map((item) => (
+                    <button
+                      key={item.format}
+                      type="button"
+                      className="dropdown-item"
+                      onClick={() => {
+                        setOpenMenu(null);
+                        onCopyCommand(
+                          item.format,
+                          effectiveUrl,
+                          task.filename,
+                          task.headers
+                        );
+                      }}
+                    >
+                      <span>{item.label}</span>
+                      <Copy size={12} />
+                    </button>
+                  ))}
+                </div>
+              )}
+            </div>
+
+            {/* Delete Menu */}
+            <div className="dropdown-wrap">
+              <button
+                type="button"
+                className="btn-xs danger"
+                onClick={() => toggleMenu('delete')}
+              >
+                <Trash2 size={11.5} />
+                删除
+              </button>
+              {openMenu === 'delete' && (
+                <div className="dropdown-menu" onClick={(e) => e.stopPropagation()}>
+                  <button
+                    type="button"
+                    className="dropdown-item"
+                    onClick={() => {
+                      setOpenMenu(null);
+                      onRemove(task.id, false);
+                    }}
+                  >
+                    <span>仅移除任务记录</span>
+                    <Check size={12} />
+                  </button>
+                  <button
+                    type="button"
+                    className="dropdown-item danger"
+                    onClick={() => {
+                      setOpenMenu(null);
+                      if (window.confirm('确定移除任务并删除本地文件「' + task.filename + '」？')) onRemove(task.id, true);
+                    }}
+                  >
+                    <span>删除记录并删文件</span>
+                    <Trash2 size={12} />
+                  </button>
+                </div>
+              )}
+            </div>
+          </div>
+        </div>
+        </section>
+      )}
+    </article>
+  );
+});

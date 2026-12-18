@@ -28,7 +28,6 @@ export function App() {
         totalSpeedBps={store.totalSpeedBps}
         activeCount={store.activeCount}
         totalTaskCount={store.tasks.length}
-        speedHistory={store.speedHistory}
         pulseTick={store.pulseTick}
         theme={store.config?.theme ?? 'light'}
         onSelectPan={(panId) => void store.switchPan(panId)}
@@ -49,7 +48,7 @@ export function App() {
           toast={store.toast}
           onPanAction={(action) => void store.panAction(store.activePanId, action)}
           onToggleScriptMenu={() => store.setScriptMenuOpen(!store.scriptMenuOpen)}
-          onReturnToPan={() => store.setViewMode('pan')}
+          onReturnToPan={() => void store.switchPan(store.activePanId)}
           onCopyUrl={(url) => void store.copyText(url, '已复制当前网盘页面地址')}
           onToastAction={(route) => store.setViewMode(route)}
           onDismissToast={store.dismissToast}
@@ -82,24 +81,27 @@ export function App() {
           {store.viewMode === 'downloads' && (
             <DownloadCenter
               config={store.config}
+              onDensity={(downloadDensity) => void store.updateConfig({ downloadDensity }, true)}
+              onOpenLogs={async () => {
+                const ok = await window.linkswift.app.openDownloadLogs().catch(() => false);
+                if (!ok) store.showToast({ level: 'error', text: '无法打开下载日志目录' });
+              }}
               tasks={store.tasks}
               totalSpeedBps={store.totalSpeedBps}
-              activeCount={store.activeCount}
+              speedHistory={store.speedHistory}
               onEnqueueDownload={store.enqueueDownload}
-              onPause={(id) => void store.pauseDownload(id)}
-              onResume={(id) => void store.resumeDownload(id)}
-              onRetry={(id) => void store.retryDownload(id)}
+              onPause={store.pauseDownload}
+              onResume={store.resumeDownload}
+              onRetry={store.retryDownload}
               onUpdateUrl={store.updateDownloadUrl}
-              onRemove={(id, deleteFile) => void store.removeDownload(id, deleteFile)}
+              onRemove={store.removeDownload}
               onClearCompleted={() => void store.clearCompletedDownloads()}
               onPushExternal={store.pushExternal}
-              onCopyCommand={(format, url, filename, headers) =>
-                void store.copyCommand(format, url, filename, headers)
-              }
-              onOpenPath={(targetPath) => void store.openPath(targetPath)}
-              onShowInFolder={(targetPath) => void store.showInFolder(targetPath)}
+              onCopyCommand={store.copyCommand}
+              onOpenPath={store.openPath}
+              onShowInFolder={store.showInFolder}
               onOpenCommandPalette={() => store.setCommandPaletteOpen(true)}
-              onReturnToPan={() => store.setViewMode('pan')}
+              onReturnToPan={() => void store.switchPan(store.activePanId)}
             />
           )}
 
@@ -108,7 +110,7 @@ export function App() {
               config={store.config}
               onUpdateConfig={store.updateConfig}
               onSelectDirectory={store.selectDirectory}
-              onOpenPath={(targetPath) => void store.openPath(targetPath)}
+              onOpenPath={store.openPath}
               onTestExternal={store.testExternal}
             />
           )}
@@ -123,9 +125,7 @@ export function App() {
         onOpenShare={(panId, url, code) => void store.openShareLink(panId, url, code)}
         onEnqueueDownload={store.enqueueDownload}
         onPushExternal={store.pushExternal}
-        onCopyCommand={(format, url, filename, headers) =>
-          void store.copyCommand(format, url, filename, headers)
-        }
+        onCopyCommand={store.copyCommand}
         onCopyText={(text, msg) => void store.copyText(text, msg)}
       />
     </div>

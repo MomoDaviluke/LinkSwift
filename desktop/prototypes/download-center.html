@@ -1,0 +1,121 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'">
+<title>LinkSwift 下载中心预览</title>
+<style>
+*{box-sizing:border-box}
+:root{--ink:#172538;--sub:#64748a;--line:#e3e9f1;--blue:#145ddc;--pale:#e5efff;--paper:white;--bg:#f3f6fa;--row:66px;--bad:#bc462f;--good:#008568}
+body{margin:0;color:var(--ink);background:var(--paper);font:14px "Segoe UI","Microsoft YaHei UI",sans-serif;font-variant-numeric:tabular-nums;height:100dvh;display:grid;grid-template-rows:minmax(0,1fr);grid-template-columns:198px minmax(0,1fr)}
+body.dense{--row:49px;font-size:13px}
+body.dark{--ink:#edf4ff;--sub:#a2b1c6;--line:#2a384c;--blue:#80b6ff;--pale:#203960;--paper:#151f2e;--bg:#101927;--bad:#ff937c;--good:#51d6ad}
+button,input{font:inherit;color:inherit;border:0;background:none;border-radius:7px;padding:8px 12px}
+button{cursor:pointer;white-space:nowrap}
+button:hover,.row:hover{background:var(--bg)}
+button:focus-visible,input:focus-visible{outline:2px solid var(--blue)}
+svg{width:18px;height:18px;vertical-align:middle;flex:none}
+aside{background:var(--bg);border-right:1px solid var(--line);padding:22px 14px;display:flex;flex-direction:column;gap:5px;overflow:auto}
+.brand{display:flex;gap:10px;align-items:center;font:bold 21px "Segoe UI";padding:0 9px 22px;letter-spacing:-.8px}
+.brand svg{width:32px;height:32px;background:#165ee9;padding:5px;border-radius:10px;color:white}
+aside button{display:flex;gap:12px;align-items:center;font-weight:500;padding:11px 13px}
+aside button:hover{background:var(--paper)}
+aside button.on,.switch .on{background:var(--pale);color:var(--blue);font-weight:600}
+aside button span:last-child{margin-left:auto;font-size:12px}
+aside label{margin:22px 12px 6px;color:var(--sub);font-size:12px}
+aside .end{margin-top:auto}
+main{min-height:0;min-width:0;display:flex;flex-direction:column;padding:0 26px}
+header,nav,footer,.switch,.metric,.group,.file{display:flex;align-items:center;gap:10px}
+header{height:84px;gap:22px;flex-shrink:0}
+h1{font-size:23px;margin:0;letter-spacing:-.6px}
+.metric{font-size:22px;color:var(--blue);font-weight:650;gap:5px}
+.metric small{font-size:13px}
+#trend{width:100px;height:32px}
+#preview{margin-left:auto;font-size:12px;color:var(--sub)}
+.switch{border:1px solid var(--line);border-radius:9px;padding:3px;gap:2px}
+.switch button{font-size:13px;padding:6px 12px}
+nav{height:56px;border-bottom:1px solid var(--line);gap:18px}
+nav button{height:100%;border-radius:0;color:var(--sub);padding:0 1px;border-bottom:2px solid transparent}
+nav button.on{border-color:var(--blue);color:var(--blue);font-weight:600}
+nav small{margin-left:5px}
+input{margin-left:auto;min-width:90px;width:190px;border:1px solid var(--line);background:var(--bg)}
+#list{flex:1;min-height:0;overflow:auto;scrollbar-gutter:stable}
+.grid{display:grid;grid-template-columns:minmax(150px,1.55fr) minmax(135px,1.15fr) 106px 80px 90px;align-items:center;gap:16px}
+.head{position:sticky;top:0;z-index:1;background:var(--paper);height:39px;color:var(--sub);font-size:12px}
+.row{height:var(--row);border-bottom:1px solid var(--line)}
+.row>*:nth-child(n+3),.head>*:nth-child(n+3){text-align:right}
+.file{min-width:0;cursor:pointer;text-align:left;padding:0;overflow:hidden}
+.file b,.file small{display:block;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.file b{font-weight:600}
+.file span{min-width:0}
+.file svg{color:var(--blue);width:32px;height:35px;padding:6px;background:var(--pale);border-radius:6px}
+small,.sub{color:var(--sub);font-size:12px}
+.file small{margin-top:3px}
+.progress{display:flex;justify-content:space-between;align-items:center;font-size:12px;gap:3px}
+.track{background:var(--line);height:5px;margin-top:6px;border-radius:6px;overflow:hidden}
+.track i{display:block;height:100%;background:currentColor;border-radius:6px}
+.live{color:var(--blue)}.bad{color:var(--bad)}.done{color:var(--good)}
+.actions{display:flex;justify-content:flex-end;align-items:center;gap:3px}
+.actions button{padding:6px;color:var(--blue);font-size:13px}
+.actions button:last-child{color:var(--sub)}
+footer{height:44px;font-size:12px;color:var(--sub);border-top:1px solid var(--line)}
+footer span:last-child{margin-left:auto}
+dialog{color:var(--ink);background:var(--paper);border:1px solid var(--line);border-radius:16px;width:min(460px,94vw);padding:24px;box-shadow:0 16px 70px #0f234926}
+dialog::backdrop{background:#0c1c3545}
+dialog button{float:right;color:var(--blue)}
+dialog h2{font-size:17px;overflow-wrap:anywhere}
+dialog p{line-height:1.8}
+#empty{padding:56px 0;text-align:center}
+@media(max-width:1150px){body{grid-template-columns:66px 1fr}aside{padding:20px 8px}aside span,aside label,#trend{display:none}aside button{justify-content:center}.grid{gap:10px}}
+@media(max-width:850px){main{padding:0 12px}.grid{grid-template-columns:minmax(120px,1fr) minmax(105px,1fr) 90px 76px}.grid>*:nth-child(4),#preview{display:none}nav{gap:9px}header{gap:12px}input{width:120px}}
+@media(max-width:670px){body{grid-template-columns:1fr}aside,.file svg,.progress small,footer span:last-child{display:none}nav{flex-wrap:wrap;height:auto;padding-bottom:8px}nav button{height:34px}input{width:100%}h1{font-size:16px}.metric{font-size:16px}.grid{grid-template-columns:minmax(75px,1fr) 50px 76px 67px;gap:4px}.switch button{padding:5px}.actions button{padding:4px}.row{font-size:12px}header{gap:5px;justify-content:space-between;height:66px}}
+</style>
+<aside id="side"></aside>
+<main>
+<header><h1>下载中心</h1><div class="metric" id="speed"></div><svg id="trend" viewBox="0 0 100 32"></svg><span id="preview">本地预览 · 模拟数据</span><div class="switch"><button class="on" id="standard">标准</button><button id="compact">紧凑</button></div></header>
+<nav id="filters"></nav>
+<div id="list"><div class="grid head"><span>文件名 / 来源</span><span>进度</span><span>速度 / 状态</span><span>剩余时间</span><span>操作</span></div><div id="rows"></div></div>
+<footer><span id="summary"></span><span>模拟任务，操作不会影响真实文件</span><span>点击文件名查看诊断</span></footer>
+</main>
+<dialog id="detail"><button onclick="this.closest('dialog').close()">关闭</button><section></section></dialog>
+<script>
+const $=id=>document.getElementById(id)
+const paths={logo:'M5 5v9l7 6 7-6V5 M12 3v12 M8 11l4 4 4-4',cloud:'M6 18a5 5 0 0 1-1-10 7 7 0 0 1 13 1 4.5 4.5 0 0 1 0 9Z',down:'M12 3v12m-5-5 5 5 5-5 M4 16v4h16v-4',file:'M5 2h9l5 5v15H5Z M14 2v6h5 M9 13h6m-6 4h4',info:'M12 8h.01M12 12v4M22 12a10 10 0 1 1-20 0 10 10 0 1 1 20 0',theme:'M20 14A9 9 0 0 1 10 3a9 9 0 1 0 10 11Z'}
+const icon=k=>'<svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="'+paths[k]+'"/></svg>'
+const pans=['全部来源','夸克网盘','百度网盘','阿里云盘','迅雷网盘']
+const tabs=['全部','下载中','已暂停','异常','已完成']
+const tasks=[
+['城市航拍素材 · 第三组.zip',1,4800,64,21.4,1],['摄影课程 07 · 夜景调色.mp4',2,1200,37,.3125,1],['项目归档 2026.12.7z',3,3600,81,16.5,1],
+['移动端设计资源包.fig',1,840,42,2.4,3],['录音工程 · 混音版.wav',4,560,57,4,2],['产品手册与演示文件.pdf',2,125,100,1,4],
+['冬季壁纸合集.zip',1,368,100,1,4],['素材库备份 01.tar',3,5200,100,1,4],['本月会议记录.docx',4,18,100,1,4],['桌面客户端测试数据.zip',2,725,100,1,4],['城市印象 · 预告片.mov',1,990,100,1,4],['活动照片备份.zip',3,1640,100,1,4]
+].map(([name,pan,size,pct,speed,status],id)=>({name,pan,size,pct,speed,status,id}))
+let pan=0,tab=0,query=''
+const fmt=n=>n<1?Math.round(n*1024)+' KB/s':n.toFixed(1)+' MB/s'
+function render(){
+ const active=tasks.filter(t=>t.status===1),total=active.reduce((a,t)=>a+t.speed,0)
+ $('speed').innerHTML=icon('down')+total.toFixed(1)+'<small>MB/s</small>'
+ $('trend').innerHTML='<polyline points="0,28 10,18 16,23 24,16 32,19 39,9 48,13 55,3 66,14 73,11 79,17 89,8 100,11" fill="none" stroke="var(--blue)" stroke-width="2"/>'
+ $('side').innerHTML='<div class="brand">'+icon('logo')+'<span>LinkSwift</span></div>'+pans.map((name,i)=>(i===1?'<label>按来源筛选</label>':'')+'<button title="'+name+'" class="'+(i===pan?'on':'')+'" onclick="pan='+i+';tab=0;render()">'+icon(i?'cloud':'down')+'<span>'+name+'</span><span>'+tasks.filter(t=>!i||t.pan===i).length+'</span></button>').join('')+'<button class="end" title="切换深浅色" onclick="document.body.classList.toggle(\'dark\')">'+icon('theme')+'<span>切换深浅色</span></button>'
+ const filtered=tasks.filter(t=>(!pan||t.pan===pan)&&t.name.toLowerCase().includes(query))
+ $('filters').querySelectorAll('button').forEach((b,i)=>{b.classList.toggle('on',tab===i);b.innerHTML=tabs[i]+'<small>'+filtered.filter(t=>!i||t.status===i).length+'</small>'})
+ const shown=filtered.filter(t=>!tab||tab===t.status)
+ $('rows').innerHTML=shown.map(t=>{
+ const {name,id,status,pct,size,speed}=t,cls=['','live','sub','bad','done'][status],sec=Math.ceil(size*(1-pct/100)/speed)
+ return '<div class="grid row"><button class="file" onclick="details('+id+')" title="'+name+'">'+icon('file')+'<span><b>'+name+'</b><small>'+pans[t.pan]+'</small></span></button><div class="'+cls+'"><div class="progress"><small>'+Math.round(pct*size/100)+' / '+size+' MB</small>'+pct+'%</div><div class="track"><i style="width:'+pct+'%"></i></div></div><b class="'+cls+'">'+(status===1?fmt(speed):status===3?'链接已过期':tabs[status])+'</b><small>'+(status===1?(sec>60?Math.ceil(sec/60)+' 分钟':sec+' 秒'):'—')+'</small><div class="actions"><button onclick="act('+id+')">'+['','暂停','继续','更新','详情'][status]+'</button>'+(status!==4?'<button aria-label="查看诊断" onclick="details('+id+')">'+icon('info')+'</button>':'')+'</div></div>'
+ }).join('')||'<div id="empty">没有匹配的任务</div>'
+ $('summary').textContent=shown.length+' 项 · 全局下载中 '+active.length
+}
+function act(id){const t=tasks[id];if(t.status===4)return details(id);t.status=t.status===1?2:1;render()}
+function details(id){
+ const t=tasks[id],slow=id===1
+ $('detail').querySelector('section').innerHTML='<h2>'+t.name+'</h2><p>'+pans[t.pan]+' · '+tabs[t.status]+' · '+t.pct+'%</p><p>模拟诊断记录</p><p>入口　脚本增强下载<br>线程上限　12<br>当前响应流　'+(t.status===1?(slow?1:12):0)+'<br>分片支持　'+(slow?'服务器忽略分片请求':'支持')+'<br>当前速度　'+(t.status===1?fmt(t.speed):'—')+'</p><p class="sub">'+(t.status===3?'链接已过期。点击更新可模拟续传。':slow?'本例已回退为单流，无法仅凭当前速度判断服务端限速。':'离线预览，未访问网盘。')+'</p>'
+ $('detail').showModal()
+}
+function density(compact){document.body.classList.toggle('dense',compact);$('standard').classList.toggle('on',!compact);$('compact').classList.toggle('on',compact)}
+$('standard').onclick=()=>density(false)
+$('compact').onclick=()=>density(true)
+$('filters').innerHTML=tabs.map((name,i)=>'<button onclick="tab='+i+';render()"></button>').join('')+'<input type="search" aria-label="搜索任务" placeholder="搜索任务">'
+$('filters').querySelector('input').oninput=e=>{query=e.target.value.trim().toLowerCase();render()}
+render()
+</script>
+</html>

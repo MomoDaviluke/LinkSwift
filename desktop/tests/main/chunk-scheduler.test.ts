@@ -29,7 +29,7 @@ describe('chunk-scheduler', () => {
   describe('planSegments', () => {
     it('exports expected default thresholds', () => {
       expect(DEFAULT_MIN_CHUNK_BYTES).toBe(2 * 1024 * 1024);
-      expect(DEFAULT_MIN_SPLIT_REMAINING).toBe(2 * 1024 * 1024);
+      expect(DEFAULT_MIN_SPLIT_REMAINING).toBe(512 * 1024);
     });
 
     it('returns empty array for zero or negative byte lengths', () => {
@@ -65,7 +65,7 @@ describe('chunk-scheduler', () => {
       assertContiguousCover(segs, total);
     });
 
-    it('clamps thread counts to [1, 16]', () => {
+    it('clamps thread counts to [1, 64]', () => {
       const total = 64 * 1024 * 1024;
       const zeroThreads = planSegments(total, 0, 1024 * 1024);
       expect(zeroThreads).toHaveLength(1);
@@ -75,7 +75,7 @@ describe('chunk-scheduler', () => {
       expect(negativeThreads).toHaveLength(1);
 
       const hugeThreads = planSegments(total, 99, 1024 * 1024);
-      expect(hugeThreads).toHaveLength(16);
+      expect(hugeThreads).toHaveLength(64);
       assertContiguousCover(hugeThreads, total);
     });
 
@@ -148,6 +148,33 @@ describe('chunk-scheduler', () => {
       const s3 = stealSegment(segs, 256 * 1024);
       expect(s3).not.toBeNull();
 
+      assertContiguousCover(segs, total);
+    });
+
+    it('prioritizes slower active segments by ETA and steals 75% from markedly slow stragglers', () => {
+      const total = 16 * 1024 * 1024;
+      const segs = planSegments(total, 3, 1024 * 1024);
+      for (const s of segs) {
+        s.state = 'active';
+      }
+      // seg 0: fast (10 MB/s), largest remaining (~5.33 MB)
+      // seg 1: fast (10 MB/s), ~5.33 MB remaining
+      // seg 2: slow straggler (500 KB/s), slightly smaller remaining (~4 MB)
+      segs[2].downloaded = (segs[2].end - segs[2].start + 1) - 4 * 1024 * 1024;
+
+      const speeds = new Map<number, number>([
+        [0, 10 * 1024 * 1024],
+        [1, 10 * 1024 * 1024],
+        [2, 500 * 1024]
+      ]);
+
+      const stolen = stealSegment(segs, 512 * 1024, speeds);
+      expect(stolen).not.toBeNull();
+      // Must steal from slow seg 2, leaving ~25% (1 MiB) on seg 2 and giving ~75% (3 MiB) to stolen
+      const seg2Remaining = segs[2].end - (segs[2].start + segs[2].downloaded) + 1;
+      const stolenSize = stolen!.end - stolen!.start + 1;
+      expect(seg2Remaining).toBe(1024 * 1024);
+      expect(stolenSize).toBe(3 * 1024 * 1024);
       assertContiguousCover(segs, total);
     });
   });

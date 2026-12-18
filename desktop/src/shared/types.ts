@@ -53,6 +53,14 @@ export interface DownloadTaskSnapshot {
   targetPath: string;
   headers: Record<string, string>;
   panId?: PanId;
+  source?: 'direct' | 'script' | 'browser';
+  mirrorUrls?: string[];
+  liveStreams?: number;
+  transferCount?: number;
+  activeTargetThreads?: number;
+  throttleCount?: number;
+  endpointCount?: number;
+  retryCount?: number;
   status: DownloadStatus;
   totalBytes: number;
   downloadedBytes: number;
@@ -69,6 +77,7 @@ export interface DownloadTaskSnapshot {
 
 export interface EnqueueDownloadInput {
   url: string;
+  mirrorUrls?: string[];
   filename?: string;
   saveDir?: string;
   size?: number;
@@ -80,10 +89,13 @@ export interface EnqueueDownloadInput {
 export interface UpdateTaskUrlInput {
   id: string;
   url: string;
+  mirrorUrls?: string[];
   headers?: Record<string, string>;
 }
 
 export interface DownloadTelemetryPayload {
+  /** Periodic progress only. Lifecycle and membership changes send the full list. */
+  activeOnly?: boolean;
   tasks: DownloadTaskSnapshot[];
   totalSpeedBps: number;
   activeCount: number;
@@ -125,8 +137,10 @@ export interface AppConfig {
   maxConcurrentTasks: number;
   speedLimitBps: number;
   theme: ThemeMode;
+  downloadDensity: 'standard' | 'compact';
   minimizeToTray: boolean;
   autoInterceptScriptDownload: boolean;
+  adaptiveConcurrency: boolean;
   external: {
     aria2: Aria2ServerConfig[];
     bitcomet: BitCometConfig;
@@ -148,8 +162,10 @@ export interface AppConfigPatch {
   maxConcurrentTasks?: number;
   speedLimitBps?: number;
   theme?: ThemeMode;
+  downloadDensity?: AppConfig['downloadDensity'];
   minimizeToTray?: boolean;
   autoInterceptScriptDownload?: boolean;
+  adaptiveConcurrency?: boolean;
   external?: ExternalConfigPatch;
 }
 
@@ -222,6 +238,7 @@ export interface DesktopApi {
     getConfig(): Promise<AppConfig>;
     updateConfig(patch: AppConfigPatch): Promise<AppConfig>;
     selectDirectory(defaultPath?: string): Promise<string | null>;
+    openDownloadLogs(): Promise<boolean>;
     openPath(targetPath: string): Promise<boolean>;
     showInFolder(targetPath: string): Promise<boolean>;
     openExternal(url: string): Promise<boolean>;

@@ -1,0 +1,397 @@
+import { describe, expect, it } from 'vitest';
+import { AdaptiveConcurrencyController } from '../../src/main/download/adaptive-concurrency';
+
+describe('AdaptiveConcurrencyController', () => {
+  it('keeps targetThreads fixed at maxThreads and stagger at 0 when disabled', () => {
+    let now = 0;
+    const controller = new AdaptiveConcurrencyController({
+      enabled: false,
+      maxThreads: 24,
+      initialThreads: 8,
+      now: () => now,
+    });
+
+    expect(controller.getTargetThreads()).toBe(24);
+    expect(controller.getThrottleCount()).toBe(0);
+    expect(controller.getStaggerDelayMs(0)).toBe(0);
+    expect(controller.getStaggerDelayMs(4)).toBe(0);
+    expect(controller.getStaggerDelayMs(12)).toBe(0);
+
+    now += 3_000;
+    expect(
+      controller.onSample(50 * 1024 * 1024, {
+        activeWorkers: 24,
+        hasPendingWork: true,
+        speedLimited: false,
+      }),
+    ).toBe(24);
+
+    expect(controller.onSignal({ type: 'throttle', retryAfterMs: 25_000 })).toBe(24);
+    expect(controller.onSignal({ type: 'reset_storm' })).toBe(24);
+    expect(controller.getTargetThreads()).toBe(24);
+    expect(controller.getThrottleCount()).toBe(0);
+
+    expect(controller.setMaxThreads(16)).toBe(16);
+    expect(controller.getTargetThreads()).toBe(16);
+    expect(controller.setMaxThreads(100)).toBe(64);
+    expect(controller.setMaxThreads(0)).toBe(1);
+  });
+
+  it('starts smoothly at min(maxThreads, 12) with 4-per-batch 25ms stagger delays', () => {
+    const controller = new AdaptiveConcurrencyController({
+      enabled: true,
+      maxThreads: 64,
+    });
+
+    expect(controller.getTargetThreads()).toBe(12);
+    expect(controller.getStaggerDelayMs(-1)).toBe(0);
+    expect(controller.getStaggerDelayMs(0)).toBe(0);
+    expect(controller.getStaggerDelayMs(3)).toBe(0);
+    expect(controller.getStaggerDelayMs(4)).toBe(25);
+    expect(controller.getStaggerDelayMs(7)).toBe(25);
+    expect(controller.getStaggerDelayMs(8)).toBe(50);
+    expect(controller.getStaggerDelayMs(11)).toBe(50);
+    expect(controller.getStaggerDelayMs(12)).toBe(75);
+
+    const capped = new AdaptiveConcurrencyController({
+      enabled: true,
+      maxThreads: 8,
+    });
+    expect(capped.getTargetThreads()).toBe(8);
+  });
+
+  it('ramps up additively on >=8% gain, locks into steady after two <5% cycles, and respects gating flags', () => {
+    let now = 0;
+    const controller = new AdaptiveConcurrencyController({
+      enabled: true,
+      maxThreads: 32,
+      now: () => now,
+    });
+
+    // Baseline sample at t=0: target < 16 ramps from 12 -> 16
+    expect(
+      controller.onSample(10_000_000, {
+        activeWorkers: 12,
+        hasPendingWork: true,
+        speedLimited: false,
+      }),
+    ).toBe(16);
+
+    // Ignored before sampleIntervalMs (2000ms)
+    now = 1_500;
+    expect(
+      controller.onSample(15_000_000, {
+        activeWorkers: 16,
+        hasPendingWork: true,
+        speedLimited: false,
+      }),
+    ).toBe(16);
+
+    // Speed-limited or idle samples must not ramp up or trigger steady lock
+    now = 2_000;
+    expect(
+      controller.onSample(10_000_000, {
+        activeWorkers: 16,
+        hasPendingWork: true,
+        speedLimited: true,
+      }),
+    ).toBe(16);
+
+    now = 4_000;
+    expect(
+      controller.onSample(10_000_000, {
+        activeWorkers: 16,
+        hasPendingWork: false,
+        speedLimited: false,
+      }),
+    ).toBe(16);
+
+    now = 6_000;
+    expect(
+      controller.onSample(10_000_000, {
+        activeWorkers: 0,
+        hasPendingWork: true,
+        speedLimited: false,
+      }),
+    ).toBe(16);
+
+    // >= 8% gain: 10M -> 11M (+10%) ramps 16 -> 20
+    now = 8_000;
+    expect(
+      controller.onSample(11_000_000, {
+        activeWorkers: 16,
+        hasPendingWork: true,
+        speedLimited: false,
+      }),
+    ).toBe(20);
+
+    // Modest 6% gain (between 5% and 8%): holds at 20 without incrementing lowGainStreak
+    now = 10_000;
+    expect(
+      controller.onSample(11_660_000, {
+        activeWorkers: 20,
+        hasPendingWork: true,
+        speedLimited: false,
+      }),
+    ).toBe(20);
+
+    // First < 5% gain (+2% vs 11M baseline): holds at 20 (streak = 1)
+    now = 12_000;
+    expect(
+      controller.onSample(11_220_000, {
+        activeWorkers: 20,
+        hasPendingWork: true,
+        speedLimited: false,
+      }),
+    ).toBe(20);
+
+    // Second consecutive < 5% gain (+3% vs 11M baseline): locks into steady at 20
+    now = 14_000;
+    expect(
+      controller.onSample(11_330_000, {
+        activeWorkers: 20,
+        hasPendingWork: true,
+        speedLimited: false,
+      }),
+    ).toBe(20);
+
+    // Remains locked in steady even if throughput later spikes > 8%
+    now = 16_000;
+    expect(
+      controller.onSample(15_000_000, {
+        activeWorkers: 20,
+        hasPendingWork: true,
+        speedLimited: false,
+      }),
+    ).toBe(20);
+  });
+
+  it('applies multiplicative decrease and Retry-After cooldown (capped at 60s), then resumes probing', () => {
+    let now = 0;
+    const controller = new AdaptiveConcurrencyController({
+      enabled: true,
+      maxThreads: 64,
+      initialThreads: 24,
+      now: () => now,
+    });
+
+    // Establish baseline and ramp once: 24 -> 28
+    controller.onSample(20_000_000, {
+      activeWorkers: 24,
+      hasPendingWork: true,
+      speedLimited: false,
+    });
+    now = 2_000;
+    expect(
+      controller.onSample(24_000_000, {
+        activeWorkers: 24,
+        hasPendingWork: true,
+        speedLimited: false,
+      }),
+    ).toBe(28);
+
+    // Throttle with retryAfterMs = 25s -> floor(28 * 0.6) = 16, cooldown = 25s
+    now = 5_000;
+    expect(controller.onSignal({ type: 'throttle', retryAfterMs: 25_000 })).toBe(16);
+    expect(controller.getThrottleCount()).toBe(1);
+
+    // During cooldown (< 30_000), ramp-up is suppressed
+    now = 20_000;
+    expect(
+      controller.onSample(30_000_000, {
+        activeWorkers: 16,
+        hasPendingWork: true,
+        speedLimited: false,
+      }),
+    ).toBe(16);
+
+    // After cooldown (>= 30_000), probing ramp-up resumes: 16 -> 20
+    now = 30_000;
+    expect(
+      controller.onSample(22_000_000, {
+        activeWorkers: 16,
+        hasPendingWork: true,
+        speedLimited: false,
+      }),
+    ).toBe(20);
+
+    // Huge retryAfterMs is capped at 60_000ms
+    now = 35_000;
+    expect(controller.onSignal({ type: 'throttle', retryAfterMs: 180_000 })).toBe(12);
+    expect(controller.getThrottleCount()).toBe(2);
+
+    now = 94_000;
+    expect(
+      controller.onSample(25_000_000, {
+        activeWorkers: 12,
+        hasPendingWork: true,
+        speedLimited: false,
+      }),
+    ).toBe(12);
+
+    now = 96_000;
+    expect(
+      controller.onSample(25_000_000, {
+        activeWorkers: 12,
+        hasPendingWork: true,
+        speedLimited: false,
+      }),
+    ).toBe(16);
+  });
+
+  it('handles reset_storm, burst signal debouncing, and maxThreads=1 floor edge cases', () => {
+    let now = 1_000;
+    const controller = new AdaptiveConcurrencyController({
+      enabled: true,
+      maxThreads: 64,
+      initialThreads: 20,
+      now: () => now,
+    });
+
+    // Multiple signals in < 1000ms burst only back off once, while extending cooldown if larger retryAfterMs arrives
+    expect(controller.onSignal({ type: 'reset_storm' })).toBe(12); // floor(20 * 0.6) = 12
+    expect(controller.getThrottleCount()).toBe(1);
+
+    now = 1_200;
+    expect(controller.onSignal({ type: 'throttle', retryAfterMs: 25_000 })).toBe(12);
+    expect(controller.getThrottleCount()).toBe(1);
+
+    // Still inside extended 25s cooldown (1200 + 25000 = 26200)
+    now = 20_000;
+    expect(
+      controller.onSample(20_000_000, {
+        activeWorkers: 12,
+        hasPendingWork: true,
+        speedLimited: false,
+      }),
+    ).toBe(12);
+
+    // Outside burst debounce window, repeated signals step down to floor=2
+    now = 22_000;
+    expect(controller.onSignal({ type: 'reset_storm' })).toBe(7); // floor(12 * 0.6) = 7
+    now = 24_000;
+    expect(controller.onSignal({ type: 'reset_storm' })).toBe(4);
+    now = 26_000;
+    expect(controller.onSignal({ type: 'reset_storm' })).toBe(2);
+    now = 28_000;
+    expect(controller.onSignal({ type: 'reset_storm' })).toBe(2);
+    expect(controller.getThrottleCount()).toBe(5);
+
+    // setMaxThreads clamps target down to new upper bound and supports maxThreads = 1
+    expect(controller.setMaxThreads(1)).toBe(1);
+    expect(controller.getTargetThreads()).toBe(1);
+    now = 30_000;
+    expect(controller.onSignal({ type: 'throttle' })).toBe(1);
+    now = 50_000;
+    expect(
+      controller.onSample(10_000_000, {
+        activeWorkers: 1,
+        hasPendingWork: true,
+        speedLimited: false,
+      }),
+    ).toBe(1);
+  });
+
+  it('resets baselineBps on setMaxThreads so raising maxThreads after lowering can ramp up again', () => {
+    let now = 0;
+    const controller = new AdaptiveConcurrencyController({
+      enabled: true,
+      maxThreads: 32,
+      initialThreads: 20,
+      now: () => now,
+    });
+
+    // Establish a high baseline at 20 threads and lock into steady
+    controller.onSample(50_000_000, {
+      activeWorkers: 20,
+      hasPendingWork: true,
+      speedLimited: false,
+    });
+    now = 2_000;
+    controller.onSample(50_500_000, {
+      activeWorkers: 20,
+      hasPendingWork: true,
+      speedLimited: false,
+    });
+    now = 4_000;
+    controller.onSample(50_500_000, {
+      activeWorkers: 20,
+      hasPendingWork: true,
+      speedLimited: false,
+    });
+    expect(controller.getTargetThreads()).toBe(20);
+
+    // Lower cap 32 -> 8 (clamps targetThreads to 8), then raise back 8 -> 32
+    expect(controller.setMaxThreads(8)).toBe(8);
+    expect(controller.setMaxThreads(32)).toBe(8);
+
+    // Now sample at lower throughput (8 threads cannot match old 20-thread 50 MB/s baseline).
+    // Because baselineBps was reset, increasing throughput from 15M -> 20M ramps above 8!
+    now = 6_000;
+    expect(
+      controller.onSample(15_000_000, {
+        activeWorkers: 8,
+        hasPendingWork: true,
+        speedLimited: false,
+      }),
+    ).toBe(12);
+
+    now = 8_000;
+    expect(
+      controller.onSample(20_000_000, {
+        activeWorkers: 12,
+        hasPendingWork: true,
+        speedLimited: false,
+      }),
+    ).toBe(16);
+
+    now = 10_000;
+    expect(
+      controller.onSample(24_000_000, {
+        activeWorkers: 16,
+        hasPendingWork: true,
+        speedLimited: false,
+      }),
+    ).toBe(20);
+  });
+
+  it('does not ramp on initial 0 B/s startup sample and ramps normally once throughput arrives', () => {
+    let now = 0;
+    const controller = new AdaptiveConcurrencyController({
+      enabled: true,
+      maxThreads: 32,
+      now: () => now,
+    });
+
+    expect(controller.getTargetThreads()).toBe(12);
+
+    // 0 B/s sample before first byte arrives must keep targetThreads at 12
+    expect(
+      controller.onSample(0, {
+        activeWorkers: 12,
+        hasPendingWork: true,
+        speedLimited: false,
+      }),
+    ).toBe(12);
+
+    // Once real throughput arrives, initial ramp 12 -> 16 proceeds normally
+    now = 2_000;
+    expect(
+      controller.onSample(8_000_000, {
+        activeWorkers: 12,
+        hasPendingWork: true,
+        speedLimited: false,
+      }),
+    ).toBe(16);
+
+    // Subsequent >= 8% gain ramps 16 -> 20
+    now = 4_000;
+    expect(
+      controller.onSample(10_000_000, {
+        activeWorkers: 16,
+        hasPendingWork: true,
+        speedLimited: false,
+      }),
+    ).toBe(20);
+  });
+});

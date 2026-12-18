@@ -1,3 +1,4 @@
+import { LoginMonitor } from './login-monitor';
 import { randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
 import {
   BrowserWindow,
@@ -18,7 +19,7 @@ import type {
   PanViewState,
   ToastMessage
 } from '../../shared/types';
-import type { DownloadManager } from '../download/download-manager';
+import type { IDownloadEngine } from '../download/engine-interface';
 import type { CookieBridge, GmXhrService } from './gm-xhr';
 import { buildInjectionBundle, matchesScriptPattern } from './script-injector';
 
@@ -42,7 +43,7 @@ export interface PanViewManagerOptions {
   panPreloadPath: string;
   vendorDir: string;
   gmXhrService: GmXhrService;
-  downloadManager: DownloadManager;
+  downloadManager: IDownloadEngine;
   onPanStateChanged: (state: PanViewState) => void;
   onOpenCommandPalette: () => void;
   onToast: (toast: ToastMessage) => void;
@@ -213,7 +214,7 @@ export class PanViewManager {
   private readonly panPreloadPath: string;
   private readonly vendorDir: string;
   private readonly gmXhrService: GmXhrService;
-  private readonly downloadManager: DownloadManager;
+  private readonly downloadManager: IDownloadEngine;
   private readonly onPanStateChanged: (state: PanViewState) => void;
   private readonly onOpenCommandPalette: () => void;
   private readonly onToast: (toast: ToastMessage) => void;
@@ -237,6 +238,7 @@ export class PanViewManager {
   private visible = false;
   private bounds: PanBounds = { x: 0, y: 0, width: 0, height: 0 };
   private disposed = false;
+  private readonly login: LoginMonitor;
 
   constructor(options: PanViewManagerOptions) {
     this.mainWindow = options.mainWindow;
@@ -267,7 +269,15 @@ export class PanViewManager {
     }
 
     this.configureSessionInterceptors();
-    void this.refreshAllLoginStatuses();
+    this.login = new LoginMonitor(() => this.panSession.cookies.get({}), (panId, detected) => {
+      const state = this.states.get(panId);
+      if (state && state.loggedIn !== detected) {
+        state.loggedIn = detected;
+        this.emitState(panId);
+      }
+    });
+    this.panSession.cookies.on('changed', this.login.changed);
+    this.login.schedule();
   }
 
   getSession(): Session {
@@ -308,7 +318,7 @@ export class PanViewManager {
       this.applyBounds(managed);
     }
 
-    void this.refreshLoginStatus(panId);
+    this.login.schedule();
     const snapshot = this.getState(panId);
     this.onPanStateChanged(snapshot);
     return snapshot;
@@ -498,7 +508,7 @@ export class PanViewManager {
       this.injectionEpochs.delete(wcId);
       this.gmXhrService.abortAllForOwner(String(wcId));
       if (parentPanId) {
-        void this.refreshLoginStatus(parentPanId);
+        this.login.schedule();
       }
     });
 
@@ -587,38 +597,9 @@ export class PanViewManager {
     }
   }
 
-  async refreshAllLoginStatuses(): Promise<void> {
-    await Promise.allSettled(PANS.map((pan) => this.refreshLoginStatus(pan.id)));
-  }
-
-  async refreshLoginStatus(panId: PanId): Promise<void> {
-    if (this.disposed) return;
-    const meta = getPanMeta(panId);
-    const state = this.states.get(panId);
-    if (!state) return;
-
-    try {
-      const allCookies = await this.panSession.cookies.get({});
-      const authNames = new Set(meta.authCookieNames.map((n) => n.toLowerCase()));
-      const loggedIn = allCookies.some((cookie) => {
-        if (!cookie.value || !cookie.domain) return false;
-        const normalizedDomain = cookie.domain.replace(/^\./, '').toLowerCase();
-        const domainMatches = meta.cookieDomains.some(
-          (d) => normalizedDomain === d || normalizedDomain.endsWith(`.${d}`)
-        );
-        return domainMatches && authNames.has(cookie.name.toLowerCase());
-      });
-
-      if (state.loggedIn !== loggedIn) {
-        state.loggedIn = loggedIn;
-        this.emitState(panId);
-      }
-    } catch {
-      // Ignore transient cookie query failures
-    }
-  }
-
   disposeAll(): void {
+    this.panSession.cookies.removeListener('changed', this.login.changed);
+    this.login.dispose();
     this.disposed = true;
     this.gmXhrService.abortAll();
 
@@ -716,7 +697,7 @@ export class PanViewManager {
             size,
             headers,
             panId
-          });
+          }, 'browser');
 
           this.onToast({
             id: randomUUID(),
@@ -802,7 +783,7 @@ export class PanViewManager {
 
     wc.on('did-stop-loading', () => {
       this.syncNavMetadata(panId, wc, false);
-      void this.refreshLoginStatus(panId);
+      this.login.schedule();
     });
 
     wc.on('page-title-updated', (_event, title) => {
@@ -831,11 +812,12 @@ export class PanViewManager {
       if (matchesScriptPattern(currentUrl) && !this.injectedWebContents.has(wcId)) {
         void this.injectIntoWebContents(wc, panId, false);
       }
-      void this.refreshLoginStatus(panId);
+      this.login.schedule();
     });
 
     wc.on('did-navigate-in-page', (_event, _url, isMainFrame) => {
       if (!isMainFrame) return;
+      this.login.schedule();
       this.syncNavMetadata(panId, wc);
       const currentUrl = wc.getURL();
       if (matchesScriptPattern(currentUrl) && !this.injectedWebContents.has(wcId)) {

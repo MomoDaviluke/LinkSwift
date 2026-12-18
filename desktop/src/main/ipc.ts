@@ -1,4 +1,6 @@
+import { linkResult, parseTrace, requestMode } from './pan/link-diagnostics';
 import { randomUUID } from 'node:crypto';
+import { mkdir } from 'node:fs/promises';
 import { existsSync } from 'node:fs';
 import { isAbsolute, relative, resolve, sep } from 'node:path';
 import {
@@ -31,7 +33,8 @@ import type {
   UpdateTaskUrlInput,
   WindowControlAction
 } from '../shared/types';
-import type { DownloadManager } from './download/download-manager';
+import type { DownloadLog } from './download/download-log';
+import type { IDownloadEngine } from './download/engine-interface';
 import type { ExternalPusher } from './external';
 import type { GmXhrRequestPayload, GmXhrService } from './pan/gm-xhr';
 import type { PanViewManager } from './pan/view-manager';
@@ -43,7 +46,8 @@ export interface RegisterIpcDeps {
   mainWindow: BrowserWindow;
   configStore: ConfigStore;
   gmStore: GMStore;
-  downloadManager: DownloadManager;
+  downloadManager: IDownloadEngine;
+  downloadLog?: DownloadLog;
   externalPusher: ExternalPusher;
   viewManager: PanViewManager;
   gmXhrService: GmXhrService;
@@ -71,6 +75,7 @@ const VALID_WINDOW_ACTIONS = new Set<WindowControlAction>(['minimize', 'maximize
 const VALID_EXTERNAL_TARGETS = new Set<ExternalPushTarget>(['aria2', 'idm', 'bitcomet', 'abdm']);
 const VALID_COMMAND_FORMATS = new Set<CommandFormat>(['curl', 'aria2c', 'bitcomet']);
 const TERMINAL_DOWNLOAD_STATUSES = new Set(['completed', 'error', 'canceled', 'expired']);
+const MAX_MIRROR_URLS = 16;
 
 function isValidPanId(value: unknown): value is PanId {
   return typeof value === 'string' && VALID_PAN_IDS.has(value as PanId);
@@ -78,6 +83,41 @@ function isValidPanId(value: unknown): value is PanId {
 
 function isPlainRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function parseMirrorUrls(raw: unknown): string[] | undefined {
+  if (raw === undefined) {
+    return undefined;
+  }
+  if (!Array.isArray(raw)) {
+    throw new Error('Invalid mirrorUrls: array of http(s) URLs required');
+  }
+  const seen = new Set<string>();
+  const validated: string[] = [];
+  for (const entry of raw) {
+    if (typeof entry !== 'string') {
+      throw new Error('Invalid mirrorUrls: every entry must be a valid http(s) URL');
+    }
+    const trimmed = entry.trim();
+    if (!trimmed || !isHttpUrl(trimmed)) {
+      throw new Error('Invalid mirrorUrls: every entry must be a valid http(s) URL');
+    }
+    if (seen.has(trimmed)) continue;
+    seen.add(trimmed);
+    if (validated.length < MAX_MIRROR_URLS) {
+      validated.push(trimmed);
+    }
+  }
+  return validated;
+}
+
+function pickStringHeaders(raw: unknown): Record<string, string> | undefined {
+  if (!isPlainRecord(raw)) {
+    return undefined;
+  }
+  return Object.fromEntries(
+    Object.entries(raw).filter(([, v]) => typeof v === 'string') as Array<[string, string]>
+  );
 }
 
 export { validateLocalPath };
@@ -118,6 +158,7 @@ export function registerIpcHandlers(deps: RegisterIpcDeps): IpcBridgeHandle {
     configStore,
     gmStore,
     downloadManager,
+    downloadLog,
     externalPusher,
     viewManager,
     gmXhrService,
@@ -222,7 +263,8 @@ export function registerIpcHandlers(deps: RegisterIpcDeps): IpcBridgeHandle {
       defaultDownloadDir: updated.downloadDir,
       defaultThreads: updated.defaultThreads,
       maxConcurrentTasks: updated.maxConcurrentTasks,
-      speedLimitBps: updated.speedLimitBps
+      speedLimitBps: updated.speedLimitBps,
+      adaptiveConcurrency: updated.adaptiveConcurrency
     });
     return updated;
   });
@@ -240,6 +282,12 @@ export function registerIpcHandlers(deps: RegisterIpcDeps): IpcBridgeHandle {
       return null;
     }
     return result.filePaths[0];
+  });
+
+  handleMain('app:open-download-logs', async () => {
+    const dir = resolve(app.getPath('userData'), 'logs');
+    await mkdir(dir, { recursive: true });
+    return (await shell.openPath(dir)) === '';
   });
 
   handleMain('app:open-path', async (_event, rawTargetPath) => {
@@ -380,7 +428,24 @@ export function registerIpcHandlers(deps: RegisterIpcDeps): IpcBridgeHandle {
     if (!isPlainRecord(rawInput) || typeof rawInput.url !== 'string' || !isHttpUrl(rawInput.url)) {
       throw new Error('Invalid download input: valid http(s) url required');
     }
-    return downloadManager.enqueue(rawInput as unknown as EnqueueDownloadInput);
+    const mirrorUrls = parseMirrorUrls(rawInput.mirrorUrls);
+    const input: EnqueueDownloadInput = {
+      url: rawInput.url,
+      ...(mirrorUrls !== undefined ? { mirrorUrls } : {}),
+      ...(typeof rawInput.filename === 'string' ? { filename: rawInput.filename } : {}),
+      ...(typeof rawInput.saveDir === 'string' ? { saveDir: rawInput.saveDir } : {}),
+      ...(typeof rawInput.size === 'number' && Number.isFinite(rawInput.size)
+        ? { size: rawInput.size }
+        : {}),
+      ...(pickStringHeaders(rawInput.headers) !== undefined
+        ? { headers: pickStringHeaders(rawInput.headers) }
+        : {}),
+      ...(isValidPanId(rawInput.panId) ? { panId: rawInput.panId } : {}),
+      ...(typeof rawInput.threads === 'number' && Number.isFinite(rawInput.threads)
+        ? { threads: rawInput.threads }
+        : {})
+    };
+    return downloadManager.enqueue(input);
   });
 
   handleMain('download:pause', (_event, id) => downloadManager.pause(String(id ?? '')));
@@ -398,7 +463,15 @@ export function registerIpcHandlers(deps: RegisterIpcDeps): IpcBridgeHandle {
     ) {
       throw new Error('Invalid update-url input');
     }
-    return downloadManager.updateUrlAndResume(rawInput as unknown as UpdateTaskUrlInput);
+    const mirrorUrls = parseMirrorUrls(rawInput.mirrorUrls);
+    const headers = pickStringHeaders(rawInput.headers);
+    const input: UpdateTaskUrlInput = {
+      id: rawInput.id,
+      url: rawInput.url,
+      ...(mirrorUrls !== undefined ? { mirrorUrls } : {}),
+      ...(headers !== undefined ? { headers } : {})
+    };
+    return downloadManager.updateUrlAndResume(input);
   });
 
   handleMain('download:cancel', (_event, id) => downloadManager.cancel(String(id ?? '')));
@@ -535,6 +608,9 @@ export function registerIpcHandlers(deps: RegisterIpcDeps): IpcBridgeHandle {
     const senderId = sender.id;
     const ownerId = String(senderId);
     const scopedRequestId = `${ownerId}:${payload.requestId}`;
+    const trace = viewManager.resolvePanIdForSender(sender) === 'quark'
+      ? parseTrace(rawPayload.linkTrace) : undefined;
+    const started = performance.now();
     const token = Symbol('xhr');
     xhrOwners.set(scopedRequestId, { ownerId: senderId, token });
 
@@ -549,6 +625,15 @@ export function registerIpcHandlers(deps: RegisterIpcDeps): IpcBridgeHandle {
         ) {
           if (xhrOwners.get(scopedRequestId)?.token === token) {
             xhrOwners.delete(scopedRequestId);
+            if (trace) {
+              const elapsed = performance.now() - started;
+              const outcome = linkResult(xhrEvent, elapsed, trace.phase, requestMode(payload));
+              if (downloadManager.logLink) {
+                downloadManager.logLink(trace, outcome);
+              } else {
+                downloadLog?.link(trace, outcome);
+              }
+            }
           }
         }
         if (!sender.isDestroyed()) {
@@ -568,8 +653,8 @@ export function registerIpcHandlers(deps: RegisterIpcDeps): IpcBridgeHandle {
     const scopedRequestId = `${senderId}:${rawRequestId}`;
     const owner = xhrOwners.get(scopedRequestId);
     if (owner && owner.ownerId === senderId) {
-      xhrOwners.delete(scopedRequestId);
-      gmXhrService.abort(scopedRequestId);
+      // abort emits the terminal event synchronously, including its diagnostic record.
+      if (!gmXhrService.abort(scopedRequestId)) xhrOwners.delete(scopedRequestId);
     }
   });
 
@@ -593,26 +678,23 @@ export function registerIpcHandlers(deps: RegisterIpcDeps): IpcBridgeHandle {
     const panId = isValidPanId(rawInput.panId)
       ? rawInput.panId
       : viewManager.resolvePanIdForSender(event.sender);
+    const mirrorUrls = parseMirrorUrls(rawInput.mirrorUrls);
     const input: EnqueueDownloadInput = {
       url: rawInput.url,
+      ...(mirrorUrls !== undefined ? { mirrorUrls } : {}),
       filename: typeof rawInput.filename === 'string' ? rawInput.filename : undefined,
       size:
         typeof rawInput.size === 'number' && Number.isFinite(rawInput.size)
           ? rawInput.size
           : undefined,
-      headers: isPlainRecord(rawInput.headers)
-        ? Object.fromEntries(
-            Object.entries(rawInput.headers).filter(([, v]) => typeof v === 'string') as Array<
-              [string, string]
-            >
-          )
-        : undefined,
+      headers: pickStringHeaders(rawInput.headers),
       panId
     };
 
     const sender = event.sender;
     const senderId = sender.id;
-    const snap = await downloadManager.enqueue(input);
+    const trace = panId === 'quark' ? parseTrace(rawInput.linkTrace) : undefined;
+    const snap = await downloadManager.enqueue(input, 'script', trace?.operation);
     panTaskOwners.set(snap.id, { webContents: sender, senderId });
 
     sendToast({

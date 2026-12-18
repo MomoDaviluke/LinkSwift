@@ -2,6 +2,7 @@ import { createElement, type ComponentType } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { describe, expect, it, vi } from 'vitest';
 import type {
+  AppConfig,
   DownloadTaskSnapshot,
   ExternalPushResult,
   ExternalPushTarget,
@@ -13,9 +14,19 @@ const { DownloadCenter } = await vi.importActual<{
   DownloadCenter: ComponentType<{
     tasks: DownloadTaskSnapshot[];
     totalSpeedBps: number;
-    activeCount: number;
+    speedHistory: number[];
   }>;
 }>('../../src/renderer/components/DownloadCenter');
+
+const { SettingsView } = await vi.importActual<{
+  SettingsView: ComponentType<{
+    config: AppConfig | null;
+    onUpdateConfig: () => Promise<AppConfig | null>;
+    onSelectDirectory: () => Promise<string | null>;
+    onOpenPath: () => void;
+    onTestExternal: () => Promise<{ ok: boolean; message: string }>;
+  }>;
+}>('../../src/renderer/components/SettingsView');
 
 function renderTask(status: DownloadTaskSnapshot['status'], errorMessage?: string): string {
   const task: DownloadTaskSnapshot = {
@@ -26,7 +37,7 @@ function renderTask(status: DownloadTaskSnapshot['status'], errorMessage?: strin
     errorMessage
   };
   return renderToStaticMarkup(createElement(DownloadCenter, {
-    tasks: [task], totalSpeedBps: 0, activeCount: 0
+    tasks: [task], totalSpeedBps: 0, speedHistory: [0, 0]
   }));
 }
 
@@ -72,10 +83,20 @@ describe('download task recovery', () => {
   });
 });
 
-const { externalPushToast } = await vi.importActual<{
+const { externalPushToast, formatGigabitDiagnostics } = await vi.importActual<{
   externalPushToast: (
     target: ExternalPushTarget, result: ExternalPushResult
   ) => Omit<ToastMessage, 'id'>;
+  formatGigabitDiagnostics: (
+    task: Pick<
+      DownloadTaskSnapshot,
+      'threads' | 'activeTargetThreads' | 'endpointCount' | 'throttleCount'
+    >
+  ) => {
+    targetThreads: string;
+    endpointCount: string;
+    throttleCount: string;
+  };
 }>('../../src/renderer/downloadFeedback');
 
 describe('external downloader feedback', () => {
@@ -118,5 +139,137 @@ describe('external downloader feedback', () => {
   it('preserves the IDM header limitation on success, without a settings prompt', () => {
     const message = '已推送至 IDM（提示：IDM 命令行不接收自定义请求头）';
     expect(externalPushToast('idm', { ok: true, message })).toEqual({ level: 'success', text: message });
+  });
+});
+
+function createConfigFixture(adaptiveConcurrency: boolean): AppConfig {
+  return {
+    downloadDir: 'fixture/downloads',
+    defaultThreads: 16,
+    maxConcurrentTasks: 3,
+    speedLimitBps: 0,
+    theme: 'system',
+    downloadDensity: 'standard',
+    minimizeToTray: false,
+    autoInterceptScriptDownload: true,
+    adaptiveConcurrency,
+    external: {
+      aria2: [
+        {
+          id: 'aria2-default',
+          name: '本地 Aria2',
+          rpcUrl: 'http://127.0.0.1:6800/jsonrpc',
+          secret: '',
+          dir: '',
+          isDefault: true
+        }
+      ],
+      bitcomet: {
+        rpcUrl: 'http://127.0.0.1:8080/panel/task_add_httpftp_result',
+        username: '',
+        password: '',
+        dir: ''
+      },
+      abdm: {
+        rpcUrl: 'http://127.0.0.1:15151',
+        apiKey: '',
+        dir: ''
+      },
+      idm: {
+        exePath: '',
+        dir: ''
+      }
+    }
+  };
+}
+
+function renderSettings(adaptiveConcurrency: boolean): string {
+  return renderToStaticMarkup(
+    createElement(SettingsView, {
+      config: createConfigFixture(adaptiveConcurrency),
+      onUpdateConfig: async () => null,
+      onSelectDirectory: async () => null,
+      onOpenPath: () => {},
+      onTestExternal: async () => ({ ok: true, message: 'ok' })
+    })
+  );
+}
+
+describe('gigabit diagnostics formatting', () => {
+  it('formats active target threads, endpoint count, and throttle count when present', () => {
+    expect(
+      formatGigabitDiagnostics({
+        threads: 32,
+        activeTargetThreads: 24,
+        endpointCount: 4,
+        throttleCount: 2
+      })
+    ).toEqual({
+      targetThreads: '24',
+      endpointCount: '4',
+      throttleCount: '2'
+    });
+  });
+
+  it('falls back safely when gigabit fields are missing in legacy snapshots', () => {
+    expect(formatGigabitDiagnostics({ threads: 16 })).toEqual({
+      targetThreads: '16',
+      endpointCount: '—',
+      throttleCount: '0'
+    });
+  });
+
+  it('sanitizes non-finite or negative edge values without throwing', () => {
+    expect(
+      formatGigabitDiagnostics({
+        threads: 8,
+        activeTargetThreads: Number.NaN,
+        endpointCount: -3,
+        throttleCount: Number.POSITIVE_INFINITY
+      })
+    ).toEqual({
+      targetThreads: '8',
+      endpointCount: '—',
+      throttleCount: '0'
+    });
+
+    expect(
+      formatGigabitDiagnostics({
+        threads: 0,
+        activeTargetThreads: -1,
+        endpointCount: 0,
+        throttleCount: -5
+      })
+    ).toEqual({
+      targetThreads: '1',
+      endpointCount: '—',
+      throttleCount: '0'
+    });
+  });
+});
+
+describe('SettingsView adaptive concurrency toggle', () => {
+  const switchPattern =
+    /<button[^>]*role="switch"[^>]*aria-label="智能自适应并发（千兆优化）"[^>]*>/;
+
+  it('renders the adaptive concurrency switch checked when enabled', () => {
+    const html = renderSettings(true);
+    expect(html).toContain('智能自适应并发（千兆优化）');
+    expect(html).toContain(
+      '根据实时带宽与源站限流信号自动调节并发连接数（上限不超过上方线程设置），避免高并发触发 CDN 限流'
+    );
+    const match = html.match(switchPattern);
+    expect(match?.[0]).toBeTruthy();
+    expect(match?.[0]).toContain('aria-checked="true"');
+    expect(match?.[0]).toContain('class="switch on"');
+  });
+
+  it('renders the adaptive concurrency switch unchecked when disabled', () => {
+    const html = renderSettings(false);
+    const match = html.match(switchPattern);
+    expect(match?.[0]).toBeTruthy();
+    expect(match?.[0]).toContain('aria-checked="false"');
+    expect(match?.[0]).toContain('class="switch"');
+    expect(match?.[0]).not.toContain('switch on');
   });
 });

@@ -52,7 +52,13 @@ export async function exercise(stage: string, origin: string) {
       throw new Error(file + ': missing progress or completion action');
     }
   };
-  (await wait('下载中心', () => document.querySelector<HTMLButtonElement>('button[title="打开下载中心"]'))).click();
+  const density = (name: string) => document.querySelector<HTMLButtonElement>('[data-density-option="' + name + '"]');
+  await wait('默认进入下载中心', () => density('standard') && !density('standard')!.disabled);
+  await wait('列表密度', () => density(stage === 'pause' ? 'standard' : 'compact')?.getAttribute('aria-pressed') === 'true');
+  if (stage === 'pause') {
+    density('compact')!.click();
+    await wait('保存紧凑模式', async () => (await api.app.getConfig()).downloadDensity === 'compact');
+  }
   const files = ['resume.bin', 'expiring.bin'];
   if (stage === 'pause') {
     for (const file of files) {
@@ -69,6 +75,17 @@ export async function exercise(stage: string, origin: string) {
     return;
   }
 
+  const search = document.querySelector<HTMLInputElement>('[aria-label="搜索任务"]')!;
+  fill(search,'RESUME');
+  await wait('按文件名筛选', () => card(files[0]) && !card(files[1]));
+  fill(search, '');
+  await wait('清除搜索', () => card(files[1]));
+  const toggle = card(files[0])!.querySelector<HTMLButtonElement>('.details-toggle')!;
+  toggle.click();
+  await wait('详情', () => card(files[0])!.querySelector('.transfer-details'));
+  toggle.click();
+  density('standard')!.click();
+  await wait('恢复标准模式', () => density('standard')!.getAttribute('aria-pressed') === 'true');
   for (const file of files) {
     const row = await rowWith(file, '已暂停');
     if (row.querySelector('.task-pct')?.textContent !== '12.5%') throw new Error('Lost progress: ' + file);

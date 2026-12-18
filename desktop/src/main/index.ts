@@ -8,12 +8,14 @@ import {
   app,
   nativeImage,
   nativeTheme,
+  powerSaveBlocker,
   shell,
   type NativeImage
 } from 'electron';
 import { isHttpUrl } from '../shared/pans';
 import type { DownloadTelemetryPayload, ToastMessage } from '../shared/types';
-import { DownloadManager } from './download/download-manager';
+import type { IDownloadEngine } from './download/engine-interface';
+import { UtilityDownloadEngineProxy } from './download/utility-engine-proxy';
 import { ExternalPusher } from './external';
 import { registerIpcHandlers, type IpcBridgeHandle } from './ipc';
 import { GmXhrService } from './pan/gm-xhr';
@@ -32,12 +34,28 @@ let tray: Tray | null = null;
 let configStore: ConfigStore | null = null;
 let gmStore: GMStore | null = null;
 let externalPusher: ExternalPusher | null = null;
-let downloadManager: DownloadManager | null = null;
+let downloadManager: IDownloadEngine | null = null;
 let gmXhrService: GmXhrService | null = null;
 let viewManager: PanViewManager | null = null;
 let ipcHandle: IpcBridgeHandle | null = null;
+let powerSaveBlockerId: number | null = null;
 let coreInitialized = false;
 let isQuitting = false;
+
+function syncPowerSaveBlocker(hasActiveDownloads: boolean): void {
+  if (hasActiveDownloads) {
+    if (powerSaveBlockerId === null || !powerSaveBlocker.isStarted(powerSaveBlockerId)) {
+      powerSaveBlockerId = powerSaveBlocker.start('prevent-app-suspension');
+    }
+    return;
+  }
+  if (powerSaveBlockerId !== null) {
+    if (powerSaveBlocker.isStarted(powerSaveBlockerId)) {
+      powerSaveBlocker.stop(powerSaveBlockerId);
+    }
+    powerSaveBlockerId = null;
+  }
+}
 
 function loadTrayIcon(): NativeImage {
   const candidates = app.isPackaged
@@ -115,13 +133,19 @@ function ensureCoreServices(): void {
   const initialConfig = configStore.get();
   nativeTheme.themeSource = initialConfig.theme;
 
-  downloadManager = new DownloadManager({
+  const logDir = join(userDataDir, 'logs');
+
+  downloadManager = new UtilityDownloadEngineProxy({
+    workerPath: join(__dirname, 'download-worker.js'),
     stateFilePath: join(userDataDir, 'downloads.json'),
+    logDir,
     defaultDownloadDir: initialConfig.downloadDir,
     defaultThreads: initialConfig.defaultThreads,
     maxConcurrentTasks: initialConfig.maxConcurrentTasks,
     speedLimitBps: initialConfig.speedLimitBps,
+    adaptiveConcurrency: initialConfig.adaptiveConcurrency,
     onTelemetry: (payload: DownloadTelemetryPayload) => {
+      syncPowerSaveBlocker(payload.activeCount > 0);
       ipcHandle?.broadcastTelemetry(payload);
     }
   });
@@ -280,6 +304,10 @@ if (!gotSingleInstanceLock) {
     isQuitting = true;
 
     void (async () => {
+      ipcHandle?.dispose();
+      ipcHandle = null;
+      viewManager?.disposeAll();
+      viewManager = null;
       try {
         await Promise.allSettled([
           downloadManager?.shutdown(),
@@ -287,10 +315,7 @@ if (!gotSingleInstanceLock) {
           gmStore?.flush()
         ]);
       } finally {
-        ipcHandle?.dispose();
-        ipcHandle = null;
-        viewManager?.disposeAll();
-        viewManager = null;
+        syncPowerSaveBlocker(false);
         if (tray && !tray.isDestroyed()) {
           tray.destroy();
           tray = null;

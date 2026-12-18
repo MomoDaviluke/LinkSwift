@@ -66,9 +66,9 @@ textarea {
   transition: background 0.24s ease;
 }
 
-/* ==================== SIDEBAR (230px) ==================== */
+/* ==================== SIDEBAR ==================== */
 .sidebar {
-  width: 230px;
+  width: 198px;
   flex-shrink: 0;
   padding: 12px 12px 10px 14px;
   display: flex;
@@ -135,7 +135,7 @@ textarea {
   background: var(--surface-paste);
   border: 1px solid var(--hairline);
   padding: 0 10px;
-  margin-bottom: 14px;
+  margin-bottom: 10px;
   display: flex;
   align-items: center;
   gap: 8px;
@@ -287,7 +287,6 @@ textarea {
   background: var(--ok-dot);
   box-shadow: 0 0 0 3px var(--ok-soft);
   flex-shrink: 0;
-  animation: breathe 2.4s ease-in-out infinite;
 }
 
 .d-live.idle {
@@ -305,151 +304,12 @@ textarea {
   -webkit-app-region: no-drag;
 }
 
-.engine-pill {
-  width: 100%;
-  text-align: left;
-  background: var(--surface-engine);
-  border: 1px solid var(--hairline);
-  border-radius: 13px;
-  padding: 11px 12px 10px;
-  cursor: pointer;
-  position: relative;
-  overflow: hidden;
-  box-shadow: var(--shadow-card);
-  transition:
-    transform 0.24s var(--ease-spring),
-    box-shadow 0.24s ease,
-    border-color 0.2s ease,
-    background 0.2s ease;
-}
-
-.engine-pill:hover {
-  background: var(--surface-engine-hover);
-  border-color: var(--hairline-strong);
-  transform: translateY(-2px);
-  box-shadow: var(--shadow-card-hover);
-}
-
-.engine-pill:active {
-  transform: translateY(0) scale(0.985);
-}
-
-.engine-pill.active-card {
-  background: var(--surface-engine-hover);
-  border-color: var(--accent-border);
-  box-shadow: 0 0 0 3px var(--accent-soft), var(--shadow-card-hover);
-}
-
 .engine-pill.pulse {
-  animation: cardPulse 0.55s var(--ease-spring);
+  animation: cardPulse 220ms ease-out;
 }
 
 @keyframes cardPulse {
-  0% {
-    transform: scale(1);
-  }
-  35% {
-    transform: scale(1.03);
-    border-color: var(--accent);
-    box-shadow: 0 0 0 4px var(--accent-soft);
-  }
-  100% {
-    transform: scale(1);
-  }
-}
-
-.eng-top {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  font-size: 11px;
-  color: var(--ink-2);
-}
-
-.eng-dot {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  font-weight: 560;
-}
-
-.eng-dot i {
-  width: 6px;
-  height: 6px;
-  border-radius: 50%;
-  background: var(--ink-3);
-  display: inline-block;
-}
-
-.eng-dot.is-active i {
-  background: var(--ok-dot);
-  animation: breathe 2.2s ease-in-out infinite;
-}
-
-.eng-count-pill {
-  font-size: 10.5px;
-  font-weight: 600;
-  color: var(--accent-ink);
-  background: var(--accent-soft);
-  padding: 1px 6px;
-  border-radius: 99px;
-}
-
-.eng-count-pill.idle {
-  color: var(--ink-3);
-  background: var(--kbd-bg);
-}
-
-@keyframes breathe {
-  0%,
-  100% {
-    opacity: 1;
-    box-shadow: 0 0 0 0 rgba(34, 197, 94, 0.45);
-  }
-  50% {
-    opacity: 0.72;
-    box-shadow: 0 0 0 4px rgba(34, 197, 94, 0);
-  }
-}
-
-.eng-num {
-  display: flex;
-  align-items: baseline;
-  justify-content: space-between;
-  gap: 6px;
-  margin-top: 4px;
-}
-
-.eng-num strong {
-  font-family: var(--font-mono);
-  font-variant-numeric: tabular-nums;
-  font-size: 16.5px;
-  font-weight: 700;
-  letter-spacing: -0.03em;
-  color: var(--ink);
-  white-space: nowrap;
-}
-
-.eng-num strong.idle-text {
-  font-family: var(--font-sans);
-  font-size: 13.5px;
-  font-weight: 620;
-  letter-spacing: -0.01em;
-  color: var(--ink-2);
-}
-
-.eng-num span {
-  font-size: 11px;
-  color: var(--accent-ink);
-  font-weight: 560;
-  white-space: nowrap;
-}
-
-.eng-spark {
-  width: 100%;
-  height: 22px;
-  margin-top: 5px;
-  display: block;
+  45% { transform: translateY(-2px); }
 }
 
 .side-utils {
@@ -1203,63 +1063,6 @@ textarea {
   gap: 14px;
 }
 
-.kpi-grid {
-  display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
-  gap: 12px;
-}
-
-.kpi-card {
-  background: var(--canvas-subtle);
-  border: 1px solid var(--hairline);
-  border-radius: 13px;
-  padding: 13px 15px;
-  min-width: 0;
-}
-
-.kpi-label {
-  font-size: 11.5px;
-  color: var(--ink-2);
-  font-weight: 520;
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 6px;
-}
-
-.kpi-value {
-  font-family: var(--font-mono);
-  font-variant-numeric: tabular-nums;
-  font-size: 21px;
-  font-weight: 700;
-  letter-spacing: -0.03em;
-  margin-top: 5px;
-  color: var(--ink);
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.kpi-value.accent {
-  color: var(--accent-ink);
-}
-
-.kpi-value.path-val {
-  font-size: 13px;
-  font-weight: 600;
-  letter-spacing: 0;
-  margin-top: 9px;
-}
-
-.kpi-sub {
-  font-size: 11px;
-  color: var(--ink-3);
-  margin-top: 4px;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
 .toolbar-row {
   display: flex;
   align-items: center;
@@ -1398,153 +1201,6 @@ textarea {
   color: var(--ink-3);
 }
 
-/* Task Cards */
-.task-list {
-  display: flex;
-  flex-direction: column;
-  gap: 10px;
-}
-
-.task-card {
-  background: var(--surface-card);
-  border: 1px solid var(--hairline);
-  border-radius: 13px;
-  padding: 14px 16px;
-  display: flex;
-  flex-direction: column;
-  gap: 10px;
-  box-shadow: var(--shadow-card);
-  transition: border-color 0.2s ease, opacity 0.22s ease, background 0.2s ease;
-}
-
-.task-card:hover {
-  border-color: var(--hairline-strong);
-}
-
-.task-card.is-paused {
-  opacity: 0.78;
-}
-
-.task-card.is-completed {
-  background: var(--canvas-subtle);
-}
-
-.task-card.is-error {
-  border-color: rgba(220, 38, 38, 0.28);
-}
-
-.task-card.is-expired {
-  border-color: rgba(217, 119, 6, 0.34);
-}
-
-.task-top {
-  display: flex;
-  align-items: flex-start;
-  justify-content: space-between;
-  gap: 12px;
-}
-
-.task-title-wrap {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  min-width: 0;
-  flex: 1;
-}
-
-.task-title-meta {
-  min-width: 0;
-  flex: 1;
-}
-
-.task-filename {
-  font-size: 13.2px;
-  font-weight: 620;
-  color: var(--ink);
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.task-submeta {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  margin-top: 3px;
-  font-size: 11.2px;
-  color: var(--ink-3);
-  flex-wrap: wrap;
-}
-
-.task-metrics {
-  display: flex;
-  align-items: center;
-  gap: 12px;
-  font-family: var(--font-mono);
-  font-variant-numeric: tabular-nums;
-  font-size: 12px;
-  color: var(--ink-2);
-  flex-shrink: 0;
-}
-
-.task-speed {
-  color: var(--accent-ink);
-  font-weight: 650;
-}
-
-.task-pct {
-  font-weight: 650;
-  color: var(--ink);
-}
-
-/* Shimmer Progress Bar */
-.bar-bg {
-  height: 6px;
-  border-radius: 99px;
-  background: var(--seg-pending);
-  overflow: hidden;
-  position: relative;
-}
-
-.bar-in {
-  height: 100%;
-  border-radius: 99px;
-  background: var(--bar-gradient);
-  position: relative;
-  overflow: hidden;
-  transition: width 0.38s var(--ease-spring);
-}
-
-.bar-in.is-active::after {
-  content: "";
-  position: absolute;
-  inset: 0;
-  background: var(--bar-shimmer);
-  transform: translateX(-100%);
-  animation: shimmer 2s ease-in-out infinite;
-}
-
-.bar-in.is-completed {
-  background: var(--ok-dot);
-}
-
-.bar-in.is-warn {
-  background: var(--warn);
-}
-
-.bar-in.is-danger {
-  background: var(--danger);
-}
-
-@keyframes shimmer {
-  0% {
-    transform: translateX(-100%);
-  }
-  100% {
-    transform: translateX(160%);
-  }
-}
-
 /* Multi-thread Segment Visualization Grid */
 .seg-grid {
   display: grid;
@@ -1563,7 +1219,8 @@ textarea {
   height: 100%;
   border-radius: 2px;
   background: var(--accent);
-  transition: width 0.32s var(--ease-spring), opacity 0.24s ease;
+  transform-origin: left;
+  transition: transform 150ms ease-out;
 }
 
 .seg-cell.state-done .seg-fill {
@@ -1573,7 +1230,6 @@ textarea {
 
 .seg-cell.state-active .seg-fill {
   opacity: 0.72;
-  animation: seg-pulse 1.45s ease-in-out infinite;
 }
 
 .seg-cell.state-error {
@@ -1583,16 +1239,6 @@ textarea {
 .seg-cell.state-error .seg-fill {
   background: var(--danger);
   opacity: 0.85;
-}
-
-@keyframes seg-pulse {
-  0%,
-  100% {
-    opacity: 0.36;
-  }
-  50% {
-    opacity: 0.9;
-  }
 }
 
 /* Error / Expired Inline Renewal */
@@ -2225,9 +1871,6 @@ textarea {
 }
 
 @media (max-width: 900px) {
-  .kpi-grid {
-    grid-template-columns: 1fr;
-  }
   .new-task-grid {
     grid-template-columns: 1fr;
   }

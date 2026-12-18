@@ -118,15 +118,45 @@ try {
 
   stage = 'resume';
   const finished = await launch();
+  console.log('Preview [width,height,standard,compact]', await json(join(root, 'sizes.json')));
+  console.log('Production', await json(join(root, 'layout.json')));
   assert.equal(finished.length, 3);
+  const log = await readFile(join(profile, 'logs', 'download.jsonl'), 'utf8');
+  assert.doesNotMatch(log, /127\.0\.0\.1|\.bin|https?:\/\//i);
+  const events = log.trim().split('\n').map(line => JSON.parse(line));
+  assert(events.some(row => row.event === 'expired' && row.http === 410));
+  assert(events.some(row => row.event === 'error' && row.http === 404));
+  for (const task of finished) {
+    const history = events.filter(row => row.id === task.id);
+    assert(history.some(row => row.event === 'queued' && row.source === 'direct'));
+    assert.equal(history.at(-1)?.event, 'completed');
+  }
+  console.log('PASS: download diagnostics survived restart and retained HTTP failure codes.');
   for (const task of paused) {
     const done = finished.find(t => t.id === task.id);
     assert.equal(done?.filename, task.filename);
     const file = task.filename === 'expiring.bin' ? 'renewed.bin' : task.filename;
     assert.equal(new URL(done.url).pathname, '/' + file);
     const actual = requests.filter(r => r.stage === 'resume' && r.file === file && r.end > 0);
-    assert.deepEqual(actual.map(r => [r.start, r.end]).sort(),
-      task.segments.map(seg => [seg.start + seg.downloaded, seg.end]).sort());
+    const expectedRanges = task.segments.map(seg => [seg.start + seg.downloaded, seg.end]);
+    const actualRanges = actual.map(r => [r.start, r.end]);
+    // Every resumed segment must start at its exact saved offset (never re-downloading checkpointed bytes).
+    for (const [expStart, expEnd] of expectedRanges) {
+      assert(
+        actualRanges.some(([actStart, actEnd]) => actStart === expStart && actEnd === expEnd),
+        task.filename + ': missing exact resume range ' + expStart + '-' + expEnd
+      );
+    }
+    // Any extra range requests during resume must be legitimate tail work-stealing within un-downloaded remainders.
+    for (const [actStart, actEnd] of actualRanges) {
+      const matchesRemainder = expectedRanges.some(
+        ([expStart, expEnd]) => actStart >= expStart && actEnd <= expEnd
+      );
+      assert(
+        matchesRemainder,
+        task.filename + ': unexpected resume range ' + actStart + '-' + actEnd + ' outside remaining bytes'
+      );
+    }
     console.log(task.filename + ': same ID, exact resume offsets ' + actual.map(r => r.start).join(', '));
   }
   assert(requests.some(r => r.status === 410));

@@ -39,6 +39,7 @@ const api: DesktopApi = {
       ipcRenderer.invoke('app:update-config', patch),
     selectDirectory: (defaultPath?: string): Promise<string | null> =>
       ipcRenderer.invoke('app:select-directory', defaultPath),
+    openDownloadLogs: (): Promise<boolean> => ipcRenderer.invoke('app:open-download-logs'),
     openPath: (targetPath: string): Promise<boolean> =>
       ipcRenderer.invoke('app:open-path', targetPath),
     showInFolder: (targetPath: string): Promise<boolean> =>

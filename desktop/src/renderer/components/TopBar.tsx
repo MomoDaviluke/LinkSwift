@@ -105,8 +105,8 @@ export function TopBar({
           <>
             <span className="topbar-title">{panMeta.name}</span>
 
-            <span className={`status-chip ${panState.loggedIn ? 'ok' : 'muted'}`}>
-              {panState.loggedIn ? '已登录' : '未登录'}
+            <span title="仅反映网页的登录标记，下载权限以网盘响应为准" className={`status-chip ${panState.loggedIn ? 'ok' : 'muted'}`}>
+              {panState.loggedIn ? '检测到登录标记' : '登录待确认'}
             </span>
 
             <span className={`status-chip ${panState.scriptReady ? 'ok' : 'muted'}`}>
@@ -177,7 +177,7 @@ export function TopBar({
             <span className="topbar-sep" aria-hidden="true" />
             <button type="button" className="btn-soft" onClick={onReturnToPan}>
               <ArrowLeft size={13} strokeWidth={2.1} />
-              <span>返回 {panMeta.shortName}</span>
+              <span>打开{panMeta.shortName}</span>
             </button>
           </>
         ) : (
@@ -187,7 +187,7 @@ export function TopBar({
             <span className="topbar-sep" aria-hidden="true" />
             <button type="button" className="btn-soft" onClick={onReturnToPan}>
               <ArrowLeft size={13} strokeWidth={2.1} />
-              <span>返回 {panMeta.shortName}</span>
+              <span>打开{panMeta.shortName}</span>
             </button>
           </>
         )}

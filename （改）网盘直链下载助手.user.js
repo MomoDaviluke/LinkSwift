@@ -953,7 +953,7 @@
 		 * @param {Boolean} [full=false] - 是否返回完整请求信息
 		 * @returns {Promise} 包含响应数据的 `Promise` 对象
 		 */
-		async post(url, data, headers, type = "json", withOrigin = true, full = false) {
+		async post(url, data, headers, type = "json", withOrigin = true, full = false, linkTrace) {
 			let _data = data;
 			if (this.isType(data) === "object" || this.isType(data) === "array") {
 				data = JSON.stringify(data);
@@ -966,6 +966,7 @@
 			const promise = new Promise((resolve, reject) => {
 				request = base.xmlHttpRequest({
 					method: "POST", url, headers, data, responseType: type, anonymous: false,
+					...(linkTrace ? { linkTrace } : {}),
 					onloadstart: () => {
 						base.console.info("【LinkSwift】Post(start)\n请求地址：" + url + "\n请求数据：", _data, "\n请求头部：", base.standHeaders(headers, false, false, true));
 					},
@@ -5019,6 +5020,7 @@ button.downloadSubtitle:disabled {
 						$downing().find('[type="stop"]').show();
 						$downing().show();
 						base.download(link, headers, {
+							linkTrace: state.linkTrace,
 							index: String(index), name, size,
 							onProgress: (data) => {
 								const dprog = Math.min(data.progress, 100);
@@ -8378,7 +8380,7 @@ button.downloadSubtitle:disabled {
 				element.append($button);
 			});
 		},
-		async getSocialToken() {
+		async getSocialToken(trace) {
 			const now = Date.now();
 			// 检查缓存的令牌
 			const cachedToken = base.getValue("quark_social_token");
@@ -8389,9 +8391,9 @@ button.downloadSubtitle:disabled {
 				}
 			}
 			const time = Math.floor(now / 1e3);
-			const res = await base.post(config.$quark.api.getSocialToken, { "conversation_id": "300000" + time, "conversation_type": 3, "msg_id": time + "000" }, { "Content-Type": "application/json", "Cookie": String(document.cookie), "User-Agent": config.$quark.api.ua.main });
+			const res = await base.post(config.$quark.api.getSocialToken, { "conversation_id": "300000" + time, "conversation_type": 3, "msg_id": time + "000" }, { "Content-Type": "application/json", "Cookie": String(document.cookie), "User-Agent": config.$quark.api.ua.main }, "json", true, false, { ...trace, phase: "preflight" });
 			if (!res || res.code !== 0 || !res.data?.token) {
-				if (res.code == 31001) throw new Error("提示：<br/>请先登录网盘~<br/>代码：" + res.code);
+				if (res.code == 31001) throw new Error("夸克前置校验未通过（服务返回登录要求）。<br/>请检查网盘页面的登录状态，若已登录请刷新页面后重试。<br/>代码：" + res.code);
 				if (res.code || res.message) {
 					throw new Error(`提示：<br/>获取令牌失败了~<br/>${res.code ? res.code : ""} ${res.message ? res.message : ""}`);
 				} else {
@@ -8404,6 +8406,7 @@ button.downloadSubtitle:disabled {
 		},
 		async getLink() {
 			let selects = this.getSelectedList();
+			const trace = { operation: globalThis.crypto?.randomUUID?.(), page: temp.page, phase: "link" };
 			if (selects.length === 0) throw new Error("提示：<br/>请先勾选要下载的文件哦~");
 			if (selects.every(item => !item.file)) throw new Error("提示：<br/>请打开文件夹后再勾选文件~");
 			if (temp.page === "home") {
@@ -8415,12 +8418,12 @@ button.downloadSubtitle:disabled {
 					// 获取当前批次文件
 					const batch = selects.slice(i, i + batchSize);
 					const fids = batch.map(item => item.fid);
-					const token = await this.getSocialToken();
+					const token = await this.getSocialToken(trace);
 					// 发起请求获取地址
-					const res = await base.post(config.$quark.api.getLink, { "fids": fids, "speedup_session": "", "token": token }, { "Content-Type": "application/json", "Cookie": String(document.cookie), "User-Agent": config.$quark.api.ua.main });
+					const res = await base.post(config.$quark.api.getLink, { "fids": fids, "speedup_session": "", "token": token }, { "Content-Type": "application/json", "Cookie": String(document.cookie), "User-Agent": config.$quark.api.ua.main }, "json", true, false, trace);
 
 					if (!res || res.code !== 0 || !res.data) {
-						if (res.code == 31001) throw new Error("提示：<br/>请先登录网盘~<br/>代码：" + res.code);
+						if (res.code == 31001) throw new Error("夸克个人盘取链未通过（服务返回登录要求）。<br/>请检查网盘页面的登录状态，若已登录请刷新页面后重试。<br/>代码：" + res.code);
 						if (res.code == 23018) {
 							const fid = res.message?.match(/\[([a-f0-9]{32})\]/)?.[1];
 							const item = batch.find(item => item.fid === fid);
@@ -8445,6 +8448,7 @@ button.downloadSubtitle:disabled {
 					await base.sleep(1000);
 				}
 				temp.files = [data, {
+					linkTrace: trace,
 					get: {
 						dir: v => v.file === false,
 						name: v => v.file_name,
@@ -8484,13 +8488,13 @@ button.downloadSubtitle:disabled {
 					const batch = selects.slice(i, i + batchSize);
 					const fids = batch.map(item => item.fid);
 					const fids_token = batch.map(item => item.share_fid_token);
-					const token = await this.getSocialToken().catch(() => "");
+					const token = await this.getSocialToken(trace).catch(() => "");
 					// 发起请求获取地址
-					let res = await base.post(config.$quark.api.getLink, { "fids": fids, "fids_token": fids_token, pwd_id, "stoken": batch[0].stoken, "speedup_session": "", "token": token }, { "Content-Type": "application/json", "Cookie": cookie, "User-Agent": config.$quark.api.ua.main }, "json", true, true);
+					let res = await base.post(config.$quark.api.getLink, { "fids": fids, "fids_token": fids_token, pwd_id, "stoken": batch[0].stoken, "speedup_session": "", "token": token }, { "Content-Type": "application/json", "Cookie": cookie, "User-Agent": config.$quark.api.ua.main }, "json", true, true, trace);
 					if (!temp.pugs && res?.responseHeaders?.["Set-Cookie"]?.__pugs) temp.pugs = res?.responseHeaders?.["Set-Cookie"]?.__pugs;
 					res = res.responseDecode ?? res.response ?? res.responseText;
 					if (!res || res.code !== 0 || !res.data) {
-						if (res.code == 31001) throw new Error("提示：<br/>请先登录网盘~<br/>代码：" + res.code);
+						if (res.code == 31001) throw new Error("夸克分享页取链未通过（服务返回登录要求）。<br/>请检查网盘页面的登录状态，若已登录请刷新页面后重试。<br/>代码：" + res.code);
 						if (res.code == 23018) {
 							const fid = res.message?.match(/\[([a-f0-9]{32})\]/)?.[1];
 							const item = batch.find(item => item.fid === fid);
@@ -8515,6 +8519,7 @@ button.downloadSubtitle:disabled {
 					await base.sleep(1000);
 				}
 				temp.files = [data, {
+					linkTrace: trace,
 					get: {
 						dir: v => v.file === false,
 						name: v => v.file_name,

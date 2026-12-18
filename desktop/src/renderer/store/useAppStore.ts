@@ -23,7 +23,7 @@ import type {
 
 export type ViewMode = 'pan' | 'downloads' | 'settings';
 
-const SPEED_HISTORY_LENGTH = 24;
+const SPEED_HISTORY_LENGTH = 60;
 const TOAST_DURATION_MS = 4000;
 const INITIAL_PAN_ID: PanId = 'baidu';
 
@@ -70,12 +70,13 @@ function createToastId(): string {
 
 export function useAppStore() {
   const [config, setConfig] = useState<AppConfig | null>(null);
-  const [viewMode, setViewModeState] = useState<ViewMode>('pan');
+  const [viewMode, setViewModeState] = useState<ViewMode>('downloads');
   const [activePanId, setActivePanId] = useState<PanId>(INITIAL_PAN_ID);
   const [panStates, setPanStates] = useState<Record<PanId, PanViewState>>(createInitialPanStates);
   const [tasks, setTasks] = useState<DownloadTaskSnapshot[]>([]);
   const [totalSpeedBps, setTotalSpeedBps] = useState<number>(0);
   const [activeCount, setActiveCount] = useState<number>(0);
+  const speedSecond = useRef(0);
   const [speedHistory, setSpeedHistory] = useState<number[]>(() =>
     Array.from({ length: SPEED_HISTORY_LENGTH }, () => 0)
   );
@@ -218,20 +219,28 @@ export function useAppStore() {
     if (!api) return;
 
     let disposed = false;
-    const initSeq = panSwitchSeqRef.current;
 
     const unsubscribers: Unsubscribe[] = [
       api.onTelemetry((payload) => {
         if (disposed) return;
-        hasRealtimeTelemetryRef.current = true;
-        setTasks(payload.tasks);
+        if (payload.activeOnly) {
+          const updates = new Map(payload.tasks.map(task => [task.id, task]));
+          setTasks(prev => prev.map(task => updates.get(task.id) ?? task));
+        } else {
+          hasRealtimeTelemetryRef.current = true;
+          setTasks(payload.tasks);
+        }
         setTotalSpeedBps(payload.totalSpeedBps);
         setActiveCount(payload.activeCount);
-        setSpeedHistory((prev) => {
-          const next = prev.slice(-(SPEED_HISTORY_LENGTH - 1));
-          next.push(Math.max(0, payload.totalSpeedBps));
-          return next;
-        });
+        const second = Math.floor(payload.timestamp / 1000);
+        if (second !== speedSecond.current) {
+          const gap = Math.min(SPEED_HISTORY_LENGTH, Math.max(1, second - speedSecond.current));
+          speedSecond.current = second;
+          setSpeedHistory(prev => [...prev.slice(gap), ...Array(gap - 1).fill(0), Math.max(0, payload.totalSpeedBps)]);
+        }
+        if (!payload.activeCount && prevActiveCountRef.current) {
+          setSpeedHistory(Array(SPEED_HISTORY_LENGTH).fill(0));
+        }
         if (payload.activeCount > prevActiveCountRef.current) {
           setPulseTick((t) => t + 1);
         }
@@ -288,15 +297,6 @@ export function useAppStore() {
           syncTasks(loadedTasks);
         }
 
-        if (panSwitchSeqRef.current === initSeq) {
-          const initialState = await api.pan.switch(INITIAL_PAN_ID);
-          if (!disposed && panSwitchSeqRef.current === initSeq && initialState) {
-            setPanStates((prev) => ({
-              ...prev,
-              [initialState.panId]: initialState
-            }));
-          }
-        }
       } catch (err) {
         if (!disposed) {
           showToast({

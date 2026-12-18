@@ -6,6 +6,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { DownloadManager } from '../../src/main/download/download-manager';
+import { DownloadLog } from '../../src/main/download/download-log';
 import type { DownloadTaskSnapshot, DownloadTelemetryPayload } from '../../src/shared/types';
 
 const activeServers: Server[] = [];
@@ -179,6 +180,10 @@ describe('DownloadManager', () => {
     expect(maxObservedActive).toBeGreaterThan(0);
     expect(maxObservedActive).toBeLessThanOrEqual(2);
     expect(telemetryEvents.length).toBeGreaterThan(0);
+    const ticks = telemetryEvents.filter(p => p.activeOnly);
+    expect(ticks.length).toBeGreaterThan(0);
+    expect(ticks.every(p => p.tasks.length <= 2)).toBe(true);
+    expect(telemetryEvents.at(-1)?.tasks).toHaveLength(4);
 
     const byId = new Map(manager.list().map((t) => [t.id, t]));
     expect(fileSha256(byId.get(t1.id)!.targetPath)).toBe(sha256(files.get('/f1')!));
@@ -661,7 +666,7 @@ describe('DownloadManager', () => {
       threads: 99
     });
     expect(reservedTask.filename).toBe('_CON.txt');
-    expect(reservedTask.threads).toBe(16);
+    expect(reservedTask.threads).toBe(64);
 
     await waitFor(() => {
       const byId = new Map(manager.list().map((t) => [t.id, t.status]));
@@ -719,5 +724,89 @@ describe('DownloadManager', () => {
 
     await waitFor(() => manager.list().find((x) => x.id === t2.id)?.status === 'completed');
     expect(fileSha256(manager.list().find((x) => x.id === t2.id)!.targetPath)).toBe(expectedHash);
+  });
+});
+
+describe('local download diagnostics', () => {
+  it('rotates complete lines across restarts and retains only the latest two files', async () => {
+    const dir = makeTempDir();
+    const manager = new DownloadManager({
+      stateFilePath: join(dir, 'tasks.json'), defaultDownloadDir: dir,
+      defaultThreads: 1, maxConcurrentTasks: 1, speedLimitBps: 0
+    });
+    activeManagers.push(manager);
+    const { baseUrl } = await startServer((_req, res) => res.end('ok'));
+    const task = await manager.enqueue({ url: baseUrl + '/test' });
+    const logs = join(dir, 'logs');
+    for (let i = 0; i < 4; i++) {
+      const log = new DownloadLog(logs, 320);
+      log.write(task, 'retry', { attempt: i });
+      await log.flush();
+    }
+    for (const [file, attempt] of [['download.previous.jsonl', 2], ['download.jsonl', 3]] as const) {
+      const raw = readFileSync(join(logs, file), 'utf8');
+      expect(Buffer.byteLength(raw)).toBeLessThanOrEqual(320);
+      expect(JSON.parse(raw).attempt).toBe(attempt);
+    }
+  });
+
+  it('completes the file even when the log directory is blocked', async () => {
+    const dir = makeTempDir();
+    const logDir = join(dir, 'blocked');
+    writeFileSync(logDir, 'untouched');
+    const { baseUrl } = await startServer((_req, res) => res.end('ok'));
+    const manager = new DownloadManager({
+      stateFilePath: join(dir, 'tasks.json'), defaultDownloadDir: dir, logDir,
+      defaultThreads: 1, maxConcurrentTasks: 1, speedLimitBps: 0
+    });
+    activeManagers.push(manager);
+    await manager.enqueue({ url: baseUrl + '/test', filename: 'test.bin' });
+    await waitFor(() => manager.list()[0].status === 'completed');
+    await manager.shutdown();
+    expect(readFileSync(join(dir, 'test.bin'), 'utf8')).toBe('ok');
+    expect(readFileSync(logDir, 'utf8')).toBe('untouched');
+  });
+
+  it('records real transfers, retries, fallback and failure without private input', async () => {
+    const dir = makeTempDir();
+    const data = Buffer.alloc(2 * 1024 * 1024);
+    let first = true;
+    const { baseUrl } = await startServer((req, res) => {
+      if (first) {
+        first = false;
+        res.writeHead(503).end();
+      } else if (req.url?.startsWith('/plain')) {
+        res.writeHead(200, { 'Content-Length': data.length }).end(data);
+      } else if (req.url?.startsWith('/expired')) {
+        res.writeHead(403).end();
+      } else serveRangeData(data, req, res, 80);
+    });
+    const manager = new DownloadManager({
+      stateFilePath: join(dir, 'tasks.json'), logDir: join(dir, 'logs'),
+      defaultDownloadDir: dir, defaultThreads: 2, maxConcurrentTasks: 1,
+      speedLimitBps: 0, minChunkBytes: 128 * 1024, baseRetryDelayMs: 5
+    });
+    activeManagers.push(manager);
+    const task = await manager.enqueue({
+      url: baseUrl + '/private-url?token=private-token', filename: 'private-name',
+      headers: { Cookie: 'private-cookie', Authorization: 'private-auth' }, panId: 'baidu'
+    }, 'script');
+    await manager.enqueue({ url: baseUrl + '/plain' });
+    await manager.enqueue({ url: baseUrl + '/expired' });
+    await waitFor(() => manager.list().every(t => ['completed', 'expired'].includes(t.status)));
+    await manager.clearCompleted();
+    await manager.shutdown();
+    const raw = readFileSync(join(dir, 'logs', 'download.jsonl'), 'utf8');
+    expect(raw).not.toMatch(/private-|127\.0\.0\.1|Cookie|Authorization|linkswift-dl-manager/i);
+    const rows = raw.trim().split('\n').map(line => JSON.parse(line));
+    expect(rows).toEqual(expect.arrayContaining([
+      expect.objectContaining({ id: task.id, source: 'script', pan: 'baidu' }),
+      expect.objectContaining({ event: 'retry', http: 503, phase: 'probe' }),
+      expect.objectContaining({ event: 'sample', streams: 2, range: true }),
+      expect.objectContaining({ event: 'completed', peakStreams: 2, bytes: data.length }),
+      expect.objectContaining({ event: 'completed', peakStreams: 1, range: false }),
+      expect.objectContaining({ event: 'expired', http: 403 })
+    ]));
+    expect(rows.find(r => r.event === 'sample').streamBps.every((n: number) => n > 0)).toBe(true);
   });
 });

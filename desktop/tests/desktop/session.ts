@@ -4,7 +4,8 @@ import { globalAgent as http } from 'node:http';
 import { globalAgent as https } from 'node:https';
 import { join } from 'node:path';
 import { app, BrowserWindow, session } from 'electron';
-import { DownloadManager } from '../../src/main/download/download-manager';
+import type { IDownloadEngine } from '../../src/main/download/engine-interface';
+import { UtilityDownloadEngineProxy } from '../../src/main/download/utility-engine-proxy';
 import { registerIpcHandlers, type RegisterIpcDeps } from '../../src/main/ipc';
 import { ConfigStore } from '../../src/main/store/config-store';
 import { GMStore } from '../../src/main/store/gm-store';
@@ -17,17 +18,20 @@ const stage = process.env.LINKSWIFT_QA_STAGE;
 const port = Number(process.env.LINKSWIFT_QA_PORT);
 const result = join(root, stage === 'pause' ? 'pause.json' : 'resume.json');
 
-async function run() {
+async function run(): Promise<{ workerPid: number }> {
   assert(stage === 'pause' || stage === 'resume');
   assert(Number.isInteger(port) && port > 0 && port <= 65535);
   app.setPath('userData', profile);
   app.setPath('sessionData', profile);
   app.setPath('downloads', downloads);
+  if (stage === 'pause') app.commandLine.appendSwitch('force-prefers-reduced-motion');
   app.commandLine.appendSwitch('disable-background-networking');
   app.commandLine.appendSwitch('host-resolver-rules', 'MAP * ~NOTFOUND');
 
-  // Chromium may load the local shell only. The production downloader uses
-  // node:http(s), so constrain that independent network stack as well.
+  // Chromium may load the local shell only. The production download engine runs
+  // in an isolated Electron utilityProcess using node:http(s); constrain the main
+  // process node:http(s) agents too so any in-process fallback or accidental fetch
+  // cannot escape the loopback fixture.
   let blocked = 0;
   const connect = http.createConnection.bind(http);
   http.createConnection = (options, cb) => {
@@ -48,8 +52,9 @@ async function run() {
     done({ cancel });
   });
   const mainWindow = new BrowserWindow({
-    width: 1240, height: 780, show: false,
+    width: 1240, height: 780, frame: false, show: false,
     webPreferences: {
+      offscreen: true,
       preload: join(__dirname, '../preload/shell-preload.cjs'),
       sandbox: true, contextIsolation: true, nodeIntegration: false, backgroundThrottling: false
     }
@@ -60,17 +65,20 @@ async function run() {
   const configStore = new ConfigStore(join(profile, 'config.json'), downloads);
   const gmStore = new GMStore(join(profile, 'gm-store.json'));
   const config = configStore.get();
-  const downloadManager = new DownloadManager({
+  let ipc: ReturnType<typeof registerIpcHandlers> | null = null;
+  const downloadManager = new UtilityDownloadEngineProxy({
+    workerPath: join(__dirname, 'download-worker.js'),
     stateFilePath: join(profile, 'downloads.json'),
+    logDir: join(profile, 'logs'),
     defaultDownloadDir: config.downloadDir,
     defaultThreads: config.defaultThreads,
     maxConcurrentTasks: config.maxConcurrentTasks,
     speedLimitBps: config.speedLimitBps,
-    onTelemetry: payload => ipc.broadcastTelemetry(payload)
+    adaptiveConcurrency: config.adaptiveConcurrency,
+    onTelemetry: payload => ipc?.broadcastTelemetry(payload)
   });
-  // The real renderer always asks to open a cloud view at startup. Never
-  // construct one, initialize a provider session or invoke an external tool.
-  const ipc = registerIpcHandlers({
+  // Cloud sessions and external tools stay disabled for offline acceptance.
+  ipc = registerIpcHandlers({
     mainWindow, configStore, gmStore, downloadManager,
     viewManager: {
       getStates: () => [], switchPan: () => null, setBounds: () => {}, setVisible: () => {},
@@ -80,22 +88,258 @@ async function run() {
     gmXhrService: {} as RegisterIpcDeps['gmXhrService'],
     sendToast: toast => mainWindow.webContents.send('app:toast', toast)
   });
+  let workerPid: number | null = null;
   try {
+    if (stage === 'resume') await checkPreview();
     await mainWindow.loadFile(join(__dirname, '../renderer/index.html'));
     const args = JSON.stringify([stage, 'http://127.0.0.1:' + port]);
     await mainWindow.webContents.executeJavaScript('(' + exercise.toString() + ')(...' + args + ')');
+    assert.equal(
+      downloadManager.isUsingFallback(),
+      false,
+      'Expected real Electron utilityProcess download worker, not in-process fallback'
+    );
+    workerPid = downloadManager.getWorkerPid();
+    assert(
+      typeof workerPid === 'number' && workerPid > 0 && workerPid !== process.pid,
+      `Expected distinct utilityProcess workerPid (main pid=${process.pid}, workerPid=${String(workerPid)})`
+    );
+    console.log(`[desktop-qa:${stage}] mainPid=${process.pid} workerPid=${workerPid}`);
+    if (stage === 'resume') await checkLayout(mainWindow, ipc, downloadManager, configStore);
+    else assert(await mainWindow.webContents.executeJavaScript("matchMedia('(prefers-reduced-motion: reduce)').matches && getComputedStyle(document.querySelector('.bar-in')).transitionDuration === '0s'"));
   } finally {
-    await Promise.all([downloadManager.shutdown(), configStore.flush(), gmStore.flush()]);
-    ipc.dispose();
-    mainWindow.destroy();
+    ipc?.dispose();
+    await Promise.allSettled([downloadManager.shutdown(), configStore.flush(), gmStore.flush()]);
+    if (!mainWindow.isDestroyed()) {
+      mainWindow.destroy();
+    }
   }
   assert.equal(blocked, 0, 'Unexpected network access attempted');
+  assert(typeof workerPid === 'number' && workerPid > 0, 'Missing utilityProcess workerPid');
+  return { workerPid };
 }
 
-run().then(() => {
-  writeFileSync(result, JSON.stringify({ ok: true, pid: process.pid }));
+run().then(({ workerPid }) => {
+  writeFileSync(result, JSON.stringify({ ok: true, pid: process.pid, workerPid }));
   app.exit(0);
 }).catch(error => {
   writeFileSync(result, JSON.stringify({ ok: false, error: String(error?.stack || error) }));
   app.exit(1);
 });
+
+async function checkPreview() {
+  const preview = new BrowserWindow({
+    show: false, useContentSize: true,
+    webPreferences: { sandbox: true, contextIsolation: true, nodeIntegration: false, backgroundThrottling: false }
+  });
+  const run = (js: string) => preview.webContents.executeJavaScript(js);
+  try {
+    await preview.loadFile(join(process.cwd(), 'prototypes/download-center.html'));
+    const sizes = [];
+    for (const [width, height, min] of [[960,620,5], [1240,780,8], [1440,900,10]]) {
+      preview.setContentSize(width, height);
+      await run('new Promise(r => requestAnimationFrame(() => requestAnimationFrame(() => r(true))))');
+      const [wide, standard, compact] = await run(`(() => {
+        const list = document.querySelector('#list');
+        const count = () => [...list.querySelectorAll('.row')].filter(row =>
+          row.getBoundingClientRect().bottom <= list.getBoundingClientRect().bottom).length;
+        document.querySelector('#standard').click();
+        const normal = count();
+        const overflow = list.scrollWidth > list.clientWidth || document.body.scrollWidth > innerWidth
+          || document.documentElement.scrollHeight > innerHeight || list.getBoundingClientRect().bottom > innerHeight;
+        document.querySelector('#compact').click();
+        return [overflow,normal,count()];
+      })()`);
+      assert.equal(wide, false);
+      assert(standard >= min && compact >= standard, [width, height, standard, compact].join('/'));
+      assert(compact > standard);
+      sizes.push([width, height, standard, compact]);
+    }
+    assert.deepEqual(await run(`(() => {
+      const input = document.querySelector('input');
+      input.value = '摄影';
+      input.dispatchEvent(new Event('input'));
+      const button = () => document.querySelector('.actions button');
+      const states = [document.querySelectorAll('.row').length, button().textContent];
+      button().click();
+      states.push(button().textContent);
+      button().click();
+      states.push(button().textContent);
+      document.querySelector('.file').click();
+      states.push(document.querySelector('dialog[open]').textContent.includes('单流'));
+      document.querySelector('dialog').close();
+      document.querySelectorAll('nav button')[2].click();
+      states.push(document.querySelectorAll('.row').length);
+      return states;
+    })()`), [1,'暂停','继续','暂停',true,0]);
+    writeFileSync(join(root, 'sizes.json'), JSON.stringify(sizes));
+  } finally { preview.destroy(); }
+}
+
+async function checkLayout(
+  win: BrowserWindow,
+  ipc: ReturnType<typeof registerIpcHandlers>,
+  manager: IDownloadEngine,
+  configStore: ConfigStore
+) {
+  const wc = win.webContents;
+  const run = (script: string) => wc.executeJavaScript(script);
+  const base = manager.list()[0];
+  const names = ['城市航拍素材 · 第三组.zip', '摄影课程 07 · 夜景调色.mp4', '项目归档 2026.12.7z', '移动端设计资源包.fig', '录音工程 · 混音版.wav', '产品手册与演示文件.pdf'];
+  const tasks = Array.from({length: 1000}, (_, index) => ({
+    ...base, id: 'layout-' + index, filename: index < names.length ? names[index] : '城市印象 · 影像原始素材与项目工程归档备份 ' + index + '.zip',
+    status: index < 3 ? 'downloading' as const : index === 3 ? 'paused' as const : 'completed' as const,
+    panId: (['quark','baidu','aliyun','xunlei'] as const)[index % 4],
+    speedBps: [22000000,320000,16800000][index] ?? 0, totalBytes: 2048000000,
+    downloadedBytes: [1200000000,850000000,1750000000,510000000][index] ?? 2048000000,
+    etaSeconds: [38,3760,18][index] ?? 0
+  }));
+  ipc.broadcastTelemetry({tasks, totalSpeedBps:39120000,activeCount:3,timestamp:Date.now()});
+  const sizes = [];
+  for (const [width,height,min] of [[960,620,5],[1240,780,8],[1440,900,10]]) {
+    win.setContentSize(width,height);
+    const counts = [];
+    for (const mode of ['standard','compact']) {
+      await run("document.querySelector('[data-density-option=" + mode + "]').click()");
+      const deadline = Date.now() + 5000;
+      while (!await run("document.querySelector('.downloads').dataset.density === '" + mode + "' && document.querySelectorAll('.task-card').length === 1000")) {
+        assert(Date.now() < deadline, 'density or task hydration timeout');
+        await new Promise(r => setTimeout(r, 40));
+      }
+      await new Promise(r => setTimeout(r, 250));
+      const layout = await run(`(() => {
+        const scroll = document.querySelector('.task-scroll');
+        const rows = [...document.querySelectorAll('.task-line')].slice(0,20);
+        const bottom = scroll.getBoundingClientRect().bottom;
+        return { count: rows.filter(r => r.getBoundingClientRect().bottom <= bottom).length,
+          overflow: scroll.scrollWidth - scroll.clientWidth,
+          loops: document.getAnimations().filter(a => a.effect.getTiming().iterations === Infinity).length,
+          width: innerWidth, height: innerHeight };
+      })()`);
+      assert.equal(layout.overflow, 0);
+      assert.equal(layout.loops, 0);
+      assert.equal(layout.width,width);
+      assert.equal(layout.height,height);
+      counts.push(layout.count);
+      if (process.env.LINKSWIFT_QA_CAPTURE) {
+        writeFileSync(join(process.env.LINKSWIFT_QA_CAPTURE, width + '-' + mode + '.png'), (await wc.capturePage()).toPNG());
+      }
+    }
+    assert(counts[0] >= min && counts[1] > counts[0], JSON.stringify([width,height,counts]));
+    sizes.push([width,height,...counts]);
+  }
+  await run("document.querySelector('.side-utils .util-btn:last-child').click()");
+  await new Promise(r => setTimeout(r, 550));
+  assert.equal(await run('document.documentElement.dataset.theme'), 'dark');
+  await run("document.querySelector('.details-toggle').click()");
+  await new Promise(r => setTimeout(r, 250));
+  const diag = await run(`(() => {
+    const el = document.querySelector('.transfer-details .diagnostics');
+    if (!el) return null;
+    const text = el.textContent || '';
+    return {
+      text,
+      scrollWidth: el.scrollWidth,
+      clientWidth: el.clientWidth
+    };
+  })()`);
+  assert(diag, 'Expected expanded .diagnostics block in DownloadCenter');
+  assert(diag.text.includes('目标并发'), `Missing 目标并发 in diagnostics: ${diag.text}`);
+  assert(diag.text.includes('边缘节点'), `Missing 边缘节点 in diagnostics: ${diag.text}`);
+  assert(diag.text.includes('风控降档'), `Missing 风控降档 in diagnostics: ${diag.text}`);
+  assert(
+    diag.scrollWidth <= diag.clientWidth + 1,
+    `Diagnostics horizontal overflow: scrollWidth=${diag.scrollWidth}, clientWidth=${diag.clientWidth}`
+  );
+  if (process.env.LINKSWIFT_QA_CAPTURE) writeFileSync(join(process.env.LINKSWIFT_QA_CAPTURE, 'dark.png'), (await wc.capturePage()).toPNG());
+  const timer = setInterval(() => ipc.broadcastTelemetry({tasks:tasks.slice(0,3), activeOnly:true, totalSpeedBps:39120000, activeCount:3, timestamp:Date.now()}), 250);
+  try {
+    const perf = await run('(' + measureList.toString() + ')()');
+    writeFileSync(join(root,'layout.json'),JSON.stringify({sizes,perf}));
+  } finally { clearInterval(timer); }
+
+  await checkSettingsAdaptiveToggle(win, configStore);
+}
+
+async function checkSettingsAdaptiveToggle(win: BrowserWindow, configStore: ConfigStore) {
+  const run = (script: string) => win.webContents.executeJavaScript(script);
+  const switchSelector = 'button[role="switch"][aria-label="智能自适应并发（千兆优化）"]';
+  const waitUntil = async (label: string, check: () => Promise<boolean> | boolean) => {
+    const deadline = Date.now() + 5000;
+    while (Date.now() < deadline) {
+      if (await check()) return;
+      await new Promise(r => setTimeout(r, 40));
+    }
+    throw new Error('Timed out waiting for: ' + label);
+  };
+
+  await run("document.querySelector('.side-utils .util-btn[title=\"应用设置\"]').click()");
+  await waitUntil('adaptive concurrency switch visible', async () =>
+    Boolean(
+      await run(`(() => {
+        const btn = document.querySelector(${JSON.stringify(switchSelector)});
+        return Boolean(btn && btn.getClientRects().length > 0);
+      })()`)
+    )
+  );
+
+  const initialState = await run(`(() => {
+    const btn = document.querySelector(${JSON.stringify(switchSelector)});
+    const row = btn?.closest('.setting-row');
+    return {
+      ariaChecked: btn?.getAttribute('aria-checked'),
+      rowOverflow: row ? row.scrollWidth - row.clientWidth : -1,
+      rowScrollWidth: row?.scrollWidth ?? -1,
+      rowClientWidth: row?.clientWidth ?? -1
+    };
+  })()`);
+  assert.equal(initialState.ariaChecked, 'true', 'Expected adaptiveConcurrency switch initially checked');
+  assert(
+    initialState.rowScrollWidth <= initialState.rowClientWidth + 1,
+    `Adaptive concurrency setting-row horizontal overflow: scrollWidth=${initialState.rowScrollWidth}, clientWidth=${initialState.rowClientWidth}`
+  );
+  assert.equal(configStore.get().adaptiveConcurrency, true);
+
+  await run(`document.querySelector(${JSON.stringify(switchSelector)}).click()`);
+  await waitUntil('adaptiveConcurrency switched to false', async () =>
+    (await run(`document.querySelector(${JSON.stringify(switchSelector)})?.getAttribute('aria-checked')`)) === 'false' &&
+    configStore.get().adaptiveConcurrency === false
+  );
+
+  await run(`document.querySelector(${JSON.stringify(switchSelector)}).click()`);
+  await waitUntil('adaptiveConcurrency restored to true', async () =>
+    (await run(`document.querySelector(${JSON.stringify(switchSelector)})?.getAttribute('aria-checked')`)) === 'true' &&
+    configStore.get().adaptiveConcurrency === true
+  );
+
+  await run("document.querySelector('button[aria-label=\"打开下载中心\"]').click()");
+  await waitUntil('returned to DownloadCenter', async () =>
+    Boolean(await run("document.querySelector('.downloads')"))
+  );
+}
+
+async function measureList() {
+  const input = document.querySelector<HTMLInputElement>('.task-search input')!;
+  const scroll = document.querySelector<HTMLElement>('.task-scroll')!;
+  const frame = () => new Promise<number>(resolve => requestAnimationFrame(resolve));
+  const durations = [];
+  for (let i=0;i<10;i++) {
+    const start = performance.now();
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value')!.set!.call(input, i % 2 ? '' : '摄影');
+    input.dispatchEvent(new Event('input',{bubbles:true}));
+    await frame();
+    await frame();
+    durations.push(performance.now()-start);
+    if (document.querySelectorAll('.task-line').length !== (i % 2 ? 1000 : 1)) throw Error('Search lost tasks');
+  }
+  const frames = [];
+  let last = await frame();
+  for(let i=0;i<100;i++) {
+    scroll.scrollTop += 80;
+    const now = await frame();
+    frames.push(now-last);
+    last = now;
+  }
+  const p95 = (a:number[]) => Math.round(a.sort((x,y)=>x-y)[Math.ceil(a.length*0.95)-1]);
+  return {searchP95:p95(durations),scrollP95:p95(frames)};
+}

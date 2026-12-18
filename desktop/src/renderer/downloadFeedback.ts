@@ -5,6 +5,44 @@ import type {
   ToastMessage
 } from '../shared/types';
 
+export interface GigabitDiagnostics {
+  targetThreads: string;
+  endpointCount: string;
+  throttleCount: string;
+}
+
+export function formatGigabitDiagnostics(
+  task: Pick<
+    DownloadTaskSnapshot,
+    'threads' | 'activeTargetThreads' | 'endpointCount' | 'throttleCount'
+  >
+): GigabitDiagnostics {
+  const safeThreads =
+    typeof task.threads === 'number' && Number.isFinite(task.threads) && task.threads >= 1
+      ? Math.floor(task.threads)
+      : 1;
+  const targetThreads =
+    typeof task.activeTargetThreads === 'number' &&
+    Number.isFinite(task.activeTargetThreads) &&
+    task.activeTargetThreads >= 1
+      ? String(Math.floor(task.activeTargetThreads))
+      : String(safeThreads);
+  const endpointCount =
+    typeof task.endpointCount === 'number' &&
+    Number.isFinite(task.endpointCount) &&
+    task.endpointCount >= 1
+      ? String(Math.floor(task.endpointCount))
+      : '—';
+  const throttleCount =
+    typeof task.throttleCount === 'number' &&
+    Number.isFinite(task.throttleCount) &&
+    task.throttleCount >= 0
+      ? String(Math.floor(task.throttleCount))
+      : '0';
+
+  return { targetThreads, endpointCount, throttleCount };
+}
+
 export function renewalCode(message?: string): string | undefined {
   return /^HTTP (403|410)(?:$|:)/.exec(message?.trim() ?? '')?.[1];
 }
