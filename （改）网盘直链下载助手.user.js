@@ -4887,63 +4887,178 @@ button.downloadSubtitle:disabled {
 		 * @param {String} [controlKey] - 控制唯一性的键名，用于避免重复处理
 		 */
 		waitForKeyElements(selectorElem, actionFunction, bWaitOnce, iframeSelector, controlKey) {
-			// 初始化管理器
+			// 初始化全局共享观察器管理器（每个文档仅维护 1 个 MutationObserver）
 			const manager = this.waitForKeyElements.manager || (
 				this.waitForKeyElements.manager = {
 					observers: new WeakMap(),
 					tasks: new Map(),
-					instanceCounter: 0
+					instanceCounter: 0,
+					jqueryPseudoRe: /:(?:contains|visible|hidden|eq|first|last|even|odd|gt|lt|input|button|checkbox|radio|text|password|submit|reset|file|image|selected|header|parent|animated)\b/i,
+					styleAttrRe: /\[style(?:\b|[=*^$~|\]])/i
 				}
 			);
 			const targetDoc = iframeSelector
 				? $(iframeSelector).get(0)?.contentDocument
 				: document;
-			if (!targetDoc) return; // 无效文档直接返回
-			// 生成唯一控制键
-			controlKey = controlKey || `wkfe_${manager.instanceCounter++}`;
-			// 清理重复任务
-			const existingTask = manager.tasks.get(controlKey);
-			if (existingTask) {
-				existingTask.observer.disconnect();
-				manager.tasks.delete(controlKey);
-			}
-			// 创建MutationObserver回调
-			const processElements = () => {
-				const elements = $(selectorElem, targetDoc);
+			if (!targetDoc || !targetDoc.documentElement) return; // 无效文档直接返回
+
+			const MIN_INTERVAL_MS = 150;
+			const LEAD_DELAY_MS = 50;
+
+			const configureObserver = (entry, doc) => {
+				let wantAttrs = false;
+				for (const item of entry.tasks.values()) {
+					if (item.needsAttrs) {
+						wantAttrs = true;
+						break;
+					}
+				}
+				if (entry.observeAttrs === wantAttrs && entry.observing) return;
+				entry.observer.disconnect();
+				const opts = wantAttrs
+					? { childList: true, subtree: true, attributes: true, attributeFilter: ["style"] }
+					: { childList: true, subtree: true };
+				entry.observer.observe(doc.documentElement, opts);
+				entry.observeAttrs = wantAttrs;
+				entry.observing = true;
+			};
+
+			const cleanupEntryIfEmpty = (entry, doc) => {
+				if (entry.tasks.size > 0) {
+					configureObserver(entry, doc);
+					return;
+				}
+				if (entry.timer !== null) {
+					clearTimeout(entry.timer);
+					entry.timer = null;
+				}
+				entry.observer.disconnect();
+				entry.observing = false;
+				if (entry.onVisibilityChange && typeof doc.removeEventListener === "function") {
+					doc.removeEventListener("visibilitychange", entry.onVisibilityChange);
+					entry.onVisibilityChange = null;
+				}
+				manager.observers.delete(doc);
+			};
+
+			const removeTaskByKey = (key) => {
+				const existing = manager.tasks.get(key);
+				if (!existing) return;
+				manager.tasks.delete(key);
+				existing.entry.tasks.delete(key);
+				cleanupEntryIfEmpty(existing.entry, existing.targetDoc);
+			};
+
+			const runTask = (task, doc) => {
+				let nodes;
+				if (task.selectorElem?.nodeType === 1) {
+					nodes = [task.selectorElem];
+				} else if (task.useNative && typeof doc.querySelectorAll === "function") {
+					try {
+						nodes = doc.querySelectorAll(task.selectorElem);
+					} catch {
+						task.useNative = false;
+						nodes = $(task.selectorElem, doc);
+					}
+				} else {
+					nodes = $(task.selectorElem, doc);
+				}
+				if (!nodes || nodes.length === 0) return;
 				let foundActive = false;
-				elements.each((_, el) => {
-					const jEl = $(el);
-					const isproc = jEl.data(controlKey);
-					if (isproc) return true; // 跳过已处理元素
-					const cancelAction = actionFunction(jEl);
+				for (let i = 0; i < nodes.length; i++) {
+					const el = nodes[i];
+					if (!el || task.processed.has(el)) continue;
+					const cancelAction = task.actionFunction($(el));
 					if (cancelAction) {
 						foundActive = true;
-					} else if (bWaitOnce) {
-						jEl.data(controlKey, true); // 标记已处理
+					} else if (task.bWaitOnce) {
+						task.processed.add(el);
 					}
-				});
-				// 一次性任务且找到有效元素时清理
-				if (bWaitOnce && foundActive) {
-					observer.disconnect();
-					manager.tasks.delete(controlKey);
+				}
+				if (task.bWaitOnce && foundActive) {
+					removeTaskByKey(task.controlKey);
 				}
 			};
-			// 创建Observer实例
-			const observer = new MutationObserver(processElements);
-			// 配置并启动观察
-			observer.observe(targetDoc.documentElement, {
-				childList: true,
-				subtree: true,
-				attributes: true,
-				characterData: true
-			});
-			// 注册任务
-			manager.tasks.set(controlKey, {
-				observer,
-				targetDoc
-			});
-			// 立即执行初始检查
-			processElements();
+
+			const flushEntry = (entry, doc) => {
+				entry.timer = null;
+				if (entry.tasks.size === 0) {
+					cleanupEntryIfEmpty(entry, doc);
+					return;
+				}
+				if (doc.hidden) {
+					entry.dirty = true;
+					return;
+				}
+				entry.dirty = false;
+				entry.lastRunAt = Date.now();
+				const snapshot = Array.from(entry.tasks.values());
+				for (let i = 0; i < snapshot.length; i++) {
+					const task = snapshot[i];
+					if (!entry.tasks.has(task.controlKey)) continue;
+					try {
+						runTask(task, doc);
+					} catch {
+						// 单个任务异常不应阻塞其余任务
+					}
+				}
+			};
+
+			const scheduleFlush = (entry, doc) => {
+				if (entry.timer !== null || entry.tasks.size === 0) return;
+				const elapsed = Date.now() - entry.lastRunAt;
+				const delay = elapsed >= MIN_INTERVAL_MS ? LEAD_DELAY_MS : Math.max(LEAD_DELAY_MS, MIN_INTERVAL_MS - elapsed);
+				entry.timer = setTimeout(() => flushEntry(entry, doc), delay);
+			};
+
+			// 生成唯一控制键并清理重复任务
+			controlKey = controlKey || `wkfe_${manager.instanceCounter++}`;
+			removeTaskByKey(controlKey);
+
+			// 获取或创建文档级共享观察器
+			let entry = manager.observers.get(targetDoc);
+			if (!entry) {
+				entry = {
+					observer: null,
+					tasks: new Map(),
+					timer: null,
+					lastRunAt: 0,
+					dirty: false,
+					observeAttrs: false,
+					observing: false,
+					onVisibilityChange: null
+				};
+				entry.observer = new MutationObserver(() => {
+					scheduleFlush(entry, targetDoc);
+				});
+				if (typeof targetDoc.addEventListener === "function") {
+					entry.onVisibilityChange = () => {
+						if (!targetDoc.hidden && entry.dirty) {
+							scheduleFlush(entry, targetDoc);
+						}
+					};
+					targetDoc.addEventListener("visibilitychange", entry.onVisibilityChange);
+				}
+				manager.observers.set(targetDoc, entry);
+			}
+
+			const selectorStr = typeof selectorElem === "string" ? selectorElem : "";
+			const task = {
+				controlKey,
+				selectorElem,
+				actionFunction,
+				bWaitOnce: Boolean(bWaitOnce),
+				processed: new WeakSet(),
+				useNative: !manager.jqueryPseudoRe.test(selectorStr),
+				needsAttrs: controlKey === "wkfe_inline_style" || manager.styleAttrRe.test(selectorStr)
+			};
+
+			entry.tasks.set(controlKey, task);
+			manager.tasks.set(controlKey, { entry, targetDoc, task });
+			configureObserver(entry, targetDoc);
+
+			// 立即执行初始检查（保持首屏即时响应）
+			runTask(task, targetDoc);
 		},
 	};
 
@@ -5786,13 +5901,13 @@ button.downloadSubtitle:disabled {
 				tag.remove();
 			}, true);
 			base.waitForKeyElements(".wp-s-header__vip-btn-tip", (tag) => {
-				tag.fadeOut();
+				tag.hide();
 			}, true);
 			base.waitForKeyElements(".app-user-vip-center-tip", (tag) => {
-				tag.fadeOut();
+				tag.hide();
 			}, true);
 			base.waitForKeyElements("#web-header-text-s-45", (tag) => {
-				tag.fadeOut();
+				tag.hide();
 			}, true);
 			base.waitForKeyElements(".wp-s-header__vip-btn", (tag) => {
 				tag.text("会员中心")
@@ -5801,47 +5916,47 @@ button.downloadSubtitle:disabled {
 				tag.text("会员中心")
 			}, true);
 			base.waitForKeyElements(".gOIbzPb", (tag) => {
-				tag.fadeOut();
+				tag.hide();
 			}, true);
 			base.waitForKeyElements(".wp-s-header-user__create-team-title", (tag) => {
-				tag.fadeOut();
+				tag.hide();
 			}, true);
 			base.waitForKeyElements(".web-header-ad-item", (tag) => {
-				tag.fadeOut();
+				tag.hide();
 			});
 			base.waitForKeyElements(".wp-s-header__game-entry", (tag) => {
-				tag.fadeOut();
+				tag.hide();
 			}, true)
 			base.waitForKeyElements(".btn-img-tips", (tag) => {
-				tag.fadeOut();
+				tag.hide();
 			}, true)
 			base.waitForKeyElements(".nd-operate-guidance", (tag) => {
-				tag.fadeOut();
+				tag.hide();
 			}, true)
 			base.waitForKeyElements(".module-operation-content", (tag) => {
-				tag.fadeOut();
+				tag.hide();
 				document.querySelector(".operate-guide-close").click();
 				document.querySelector(".module-canvas").click();
 			}, true)
 			base.waitForKeyElements(`[class*="module-"][class*="-box"]:not(.module-box), [class*="module-"][class*="-mask"]`, (tag) => {
-				tag.fadeOut();
+				tag.hide();
 				tag.find(".close-mask").click();
 			}, true)
 			base.waitForKeyElements(".newIcon", (tag) => {
-				tag.fadeOut();
+				tag.hide();
 			}, true);
 			base.waitForKeyElements(".u-badge__content.is-dot", (tag) => {
-				tag.fadeOut();
+				tag.hide();
 			}, true);
 			base.waitForKeyElements(".wp-side-options.g-clearfix", (tag) => {
-				tag.fadeOut();
+				tag.hide();
 			}, true);
 			base.waitForKeyElements(".wp-s-header-user__drop-channel", (tag) => {
-				tag.fadeOut();
+				tag.hide();
 			}, true);
 			// 旧版分享页-工具栏-在手机查看
 			base.waitForKeyElements(`.g-button[title*="手机"]`, (tag) => {
-				tag.fadeOut();
+				tag.hide();
 			}, true)
 			base.waitForKeyElements(".yike-entrance", (tag) => {
 				tag.remove();
@@ -5906,7 +6021,7 @@ button.downloadSubtitle:disabled {
 					} catch { }
 				}
 				if (tag.is(`:contains("插件"), :contains("相册"), :contains("笔记")`) && tag.closest("a").attr("target") !== "_blank") {
-					tag.closest("a").fadeOut();
+					tag.closest("a").hide();
 				} else {
 					tag.text(tag.text().replace("百度", ""));
 				}
@@ -5922,7 +6037,7 @@ button.downloadSubtitle:disabled {
 						type !== "mbox-homepage" &&
 						type !== "find-apps"
 					) {
-						tag.fadeOut();
+						tag.hide();
 					}
 				});
 			}, true);
@@ -6847,13 +6962,13 @@ button.downloadSubtitle:disabled {
 		},
 		greenerPage() {
 			base.waitForKeyElements(`[class*="share-list-banner"]`, (tag) => {
-				tag.fadeOut();
+				tag.hide();
 			}, true);
 			base.waitForKeyElements(`[class*="to-app"]`, (tag) => {
-				tag.fadeOut();
+				tag.hide();
 			}, true);
 			base.waitForKeyElements(`[class*="btn-mobile-save"]`, (tag) => {
-				tag.fadeOut();
+				tag.hide();
 			}, true);
 			base.waitForKeyElements(`[class*="SplashScreenImg--close"]`, (tag) => {
 				tag[0].click();
@@ -8260,25 +8375,27 @@ button.downloadSubtitle:disabled {
 		},
 		greenerPage() {
 			base.waitForKeyElements(`[class*="Activity--video-toolbar-activity"]`, (tag) => {
-				tag.fadeOut();
+				tag.hide();
 			}, true);
 			base.waitForKeyElements(`span[class*="SectionHeaderController--icon-download"]`, (tag) => {
-				tag.fadeOut();
+				tag.hide();
 			}, true);
 			base.waitForKeyElements(`div[class*="SectionHeaderController--download-popover"]`, (tag) => {
 				tag.find(".ant-popover-arrow").css({ "left": "75%" });
 			}, true);
 			base.waitForKeyElements(`div[class*="DetailLayout--client-download"]`, (tag) => {
-				tag.fadeOut();
+				tag.hide();
 			}, true);
 			base.waitForKeyElements(".next-box.share-right-side-content", (tag) => {
-				tag.fadeOut();
+				tag.hide();
 			}, true);
 			base.waitForKeyElements(`[class*="DetailLayout--container"] .feature-screen`, (tag) => {
-				tag.fadeOut();
+				tag.hide();
 			}, true);
 			base.waitForKeyElements(".ant-modal-content .ant-modal-body .right-wrap", (tag) => {
-				if (tag.find(".hint").text().includes("客户端")) tag.fadeOut();
+				const text = tag.text();
+				if (text.includes("登录") || text.includes("扫码") || tag.find("canvas, [class*='qr'], [class*='login']").length > 0) return;
+				if (tag.find(".hint").text().includes("客户端")) tag.hide();
 			}, true);
 			base.waitForKeyElements(".pc-member-entrance span.button-text", (tag) => {
 				tag.text("会员中心");
@@ -8292,7 +8409,7 @@ button.downloadSubtitle:disabled {
 				observer.observe(tag[0], config);
 			}, true);
 			base.waitForKeyElements(".pc-member-entrance .tips", (tag) => {
-				tag.fadeOut();
+				tag.hide();
 			}, true);
 			base.waitForKeyElements(".modal .modal-content .halo-animated-background .halo-content .pay-modal .close", (tag) => {
 				tag[0].click();
@@ -8391,7 +8508,7 @@ button.downloadSubtitle:disabled {
 				}
 			}
 			const time = Math.floor(now / 1e3);
-			const res = await base.post(config.$quark.api.getSocialToken, { "conversation_id": "300000" + time, "conversation_type": 3, "msg_id": time + "000" }, { "Content-Type": "application/json", "Cookie": String(document.cookie), "User-Agent": config.$quark.api.ua.main }, "json", true, false, { ...trace, phase: "preflight" });
+			const res = await base.post(config.$quark.api.getSocialToken, { "conversation_id": "300000" + time, "conversation_type": 3, "msg_id": time + "000" }, { "Content-Type": "application/json", ...(document.cookie ? { "Cookie": String(document.cookie) } : {}), "User-Agent": config.$quark.api.ua.main }, "json", true, false, { ...trace, phase: "preflight" });
 			if (!res || res.code !== 0 || !res.data?.token) {
 				if (res.code == 31001) throw new Error("夸克前置校验未通过（服务返回登录要求）。<br/>请检查网盘页面的登录状态，若已登录请刷新页面后重试。<br/>代码：" + res.code);
 				if (res.code || res.message) {
@@ -8420,7 +8537,7 @@ button.downloadSubtitle:disabled {
 					const fids = batch.map(item => item.fid);
 					const token = await this.getSocialToken(trace);
 					// 发起请求获取地址
-					const res = await base.post(config.$quark.api.getLink, { "fids": fids, "speedup_session": "", "token": token }, { "Content-Type": "application/json", "Cookie": String(document.cookie), "User-Agent": config.$quark.api.ua.main }, "json", true, false, trace);
+					const res = await base.post(config.$quark.api.getLink, { "fids": fids, "speedup_session": "", "token": token }, { "Content-Type": "application/json", ...(document.cookie ? { "Cookie": String(document.cookie) } : {}), "User-Agent": config.$quark.api.ua.main }, "json", true, false, trace);
 
 					if (!res || res.code !== 0 || !res.data) {
 						if (res.code == 31001) throw new Error("夸克个人盘取链未通过（服务返回登录要求）。<br/>请检查网盘页面的登录状态，若已登录请刷新页面后重试。<br/>代码：" + res.code);
@@ -8455,7 +8572,7 @@ button.downloadSubtitle:disabled {
 						size: v => v.size,
 						link: v => v.download_url,
 					},
-					headers: { "User-Agent": config.$quark.api.ua.main, "Cookie": String(document.cookie) },
+					headers: { "User-Agent": config.$quark.api.ua.main, ...(document.cookie ? { "Cookie": String(document.cookie) } : {}) },
 					convert: {},
 					dom: {
 						tooltip: config.$quark.dom,
@@ -8490,7 +8607,7 @@ button.downloadSubtitle:disabled {
 					const fids_token = batch.map(item => item.share_fid_token);
 					const token = await this.getSocialToken(trace).catch(() => "");
 					// 发起请求获取地址
-					let res = await base.post(config.$quark.api.getLink, { "fids": fids, "fids_token": fids_token, pwd_id, "stoken": batch[0].stoken, "speedup_session": "", "token": token }, { "Content-Type": "application/json", "Cookie": cookie, "User-Agent": config.$quark.api.ua.main }, "json", true, true, trace);
+					let res = await base.post(config.$quark.api.getLink, { "fids": fids, "fids_token": fids_token, pwd_id, "stoken": batch[0].stoken, "speedup_session": "", "token": token }, { "Content-Type": "application/json", ...(temp.pugs ? { "Cookie": cookie } : (document.cookie ? { "Cookie": String(document.cookie) } : {})), "User-Agent": config.$quark.api.ua.main }, "json", true, true, trace);
 					if (!temp.pugs && res?.responseHeaders?.["Set-Cookie"]?.__pugs) temp.pugs = res?.responseHeaders?.["Set-Cookie"]?.__pugs;
 					res = res.responseDecode ?? res.response ?? res.responseText;
 					if (!res || res.code !== 0 || !res.data) {
@@ -8528,7 +8645,7 @@ button.downloadSubtitle:disabled {
 					},
 					headers: {
 						"User-Agent": config.$quark.api.ua.main,
-						"Cookie": temp.pugs ? cookie : String(document.cookie)
+						...(temp.pugs ? { "Cookie": cookie } : (document.cookie ? { "Cookie": String(document.cookie) } : {}))
 					},
 					convert: {},
 					dom: {
@@ -8704,7 +8821,7 @@ button.downloadSubtitle:disabled {
 					const batch = selects.slice(i, i + batchSize);
 					const fids = batch.map(item => item.fid);
 					// 发起请求获取地址
-					const res = await base.post(config.$uc.api.getLink, { "fids": fids }, { "Content-Type": "application/json", "Cookie": String(document.cookie), "User-Agent": config.$uc.api.ua.main, "Sec-Ch-Ua": config.$uc.api.ua.secCh });
+					const res = await base.post(config.$uc.api.getLink, { "fids": fids }, { "Content-Type": "application/json", ...(document.cookie ? { "Cookie": String(document.cookie) } : {}), "User-Agent": config.$uc.api.ua.main, "Sec-Ch-Ua": config.$uc.api.ua.secCh });
 
 					if (!res || res.code !== 0 || !res.data) {
 						if (res.code == 31001) throw new Error("提示：<br/>请先登录网盘~<br/>代码：" + res.code);
@@ -8738,7 +8855,7 @@ button.downloadSubtitle:disabled {
 						size: v => v.size,
 						link: v => v.download_url,
 					},
-					headers: { "Cookie": String(document.cookie), "User-Agent": config.$uc.api.ua.main, "Sec-Ch-Ua": config.$uc.api.ua.secCh },
+					headers: { ...(document.cookie ? { "Cookie": String(document.cookie) } : {}), "User-Agent": config.$uc.api.ua.main, "Sec-Ch-Ua": config.$uc.api.ua.secCh },
 					convert: {},
 					dom: {
 						tooltip: config.$uc.dom,
@@ -8805,7 +8922,7 @@ button.downloadSubtitle:disabled {
 						size: v => v.size,
 						link: v => v.download_url,
 					},
-					headers: { "Cookie": String(document.cookie), "User-Agent": config.$uc.api.ua.main, "Sec-Ch-Ua": config.$uc.api.ua.secCh },
+					headers: { ...(document.cookie ? { "Cookie": String(document.cookie) } : {}), "User-Agent": config.$uc.api.ua.main, "Sec-Ch-Ua": config.$uc.api.ua.secCh },
 					convert: {},
 					dom: {
 						tooltip: config.$uc.dom,
