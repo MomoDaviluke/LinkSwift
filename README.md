@@ -6,6 +6,7 @@
 
 **原生统一 10 大网盘 + WebDAV/AList 高速桌面下载工作台**
 
+[![Latest Release](https://img.shields.io/github/v/release/MomoDaviluke/LinkSwift?label=Download&logo=github&style=for-the-badge&color=16a34a)](https://github.com/MomoDaviluke/LinkSwift/releases/latest)
 [![Stars](https://img.shields.io/github/stars/MomoDaviluke/LinkSwift?label=Stars&logo=github&style=for-the-badge&color=f59e0b)](https://github.com/MomoDaviluke/LinkSwift/stargazers)
 [![Forks](https://img.shields.io/github/forks/MomoDaviluke/LinkSwift?label=Forks&logo=github&style=for-the-badge&color=64748b)](https://github.com/MomoDaviluke/LinkSwift/network/members)
 [![License](https://img.shields.io/github/license/MomoDaviluke/LinkSwift?label=License&style=for-the-badge&color=2563eb)](./LICENSE)
@@ -25,6 +26,15 @@
 > [!IMPORTANT]
 > **合规与技术中立声明**
 > 本项目仅通过各网盘服务商的公开/官方接口获取文件下载地址，**不承诺也不实现任何服务端非会员限速绕过或破解**。实际下载速度取决于各网盘服务商策略、账号权益与用户网络环境；内置引擎专注于高吞吐本地并发承载、稳态续传、防断流与低资源占用体验。
+
+---
+
+## 下载使用（Windows 免安装便携版）
+
+前往 [GitHub Releases](https://github.com/MomoDaviluke/LinkSwift/releases/latest) 直接下载最新免安装程序，双击即可运行（无需安装浏览器插件）：
+
+- **Windows x64 便携版**：[`LinkSwift-Desktop-2.0.0-portable.exe`](https://github.com/MomoDaviluke/LinkSwift/releases/latest/download/LinkSwift-Desktop-2.0.0-portable.exe)
+- **校验文件**：[`SHA256SUMS.txt`](https://github.com/MomoDaviluke/LinkSwift/releases/latest/download/SHA256SUMS.txt)
 
 ---
 
