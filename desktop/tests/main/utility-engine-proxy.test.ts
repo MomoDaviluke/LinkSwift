@@ -767,6 +767,7 @@ describe('UtilityDownloadEngineProxy', () => {
               clearCompleted: () => inner.clearCompleted(),
               updateSettings: (patch) => inner.updateSettings(patch),
               pauseAll: () => inner.pauseAll(),
+              resumeAll: () => inner.resumeAll(),
               shutdown: async () => {
                 await workerShutdownGate;
                 await inner.shutdown();
@@ -1164,6 +1165,7 @@ describe('UtilityDownloadEngineProxy', () => {
             });
           },
           pauseAll: inner.pauseAll.bind(inner),
+          resumeAll: inner.resumeAll.bind(inner),
           shutdown: inner.shutdown.bind(inner)
         };
       }
@@ -1187,5 +1189,77 @@ describe('UtilityDownloadEngineProxy', () => {
     expect(fallbackLogged).toHaveLength(2);
     expect(fallbackLogged[0]).toEqual({ trace: preReadyTrace, outcome: okOutcome });
     expect(fallbackLogged[1]).toEqual({ trace: postReadyTrace, outcome: errOutcome });
+  });
+
+  it('forwards pauseAll, resumeAll, and archiveByPan settings across worker RPC and restart/fallback', async () => {
+    const data = Buffer.alloc(256 * 1024, 0x5a);
+    let slow = true;
+    const { baseUrl } = await startServer((req, res) =>
+      serveRangeData(data, req, res, slow ? 30 : 0)
+    );
+    const dir = makeTempDir();
+    const seenInitConfigs: DownloadEngineInitConfig[] = [];
+    const controllers: MockWorkerController[] = [];
+
+    const proxy = new UtilityDownloadEngineProxy({
+      workerPath: 'mock-worker.js',
+      stateFilePath: join(dir, 'tasks.json'),
+      defaultDownloadDir: dir,
+      defaultThreads: 2,
+      maxConcurrentTasks: 1,
+      speedLimitBps: 0,
+      adaptiveConcurrency: true,
+      archiveByPan: false,
+      restartBackoffMs: [10],
+      maxRestartsInWindow: 2,
+      forkWorker: () => {
+        const ctrl = createChannelMockWorker({
+          createManager: (config, onTelemetry) => {
+            seenInitConfigs.push({ ...config });
+            return new DownloadManager({
+              ...config,
+              minChunkBytes: 64 * 1024,
+              telemetryIntervalMs: 30,
+              onTelemetry
+            });
+          }
+        });
+        controllers.push(ctrl);
+        return ctrl.proc;
+      }
+    });
+    activeEngines.push(proxy);
+
+    proxy.updateSettings({ archiveByPan: true });
+    const t1 = await proxy.enqueue({
+      url: `${baseUrl}/a`,
+      filename: 'a.bin',
+      panId: 'quark'
+    });
+    const t2 = await proxy.enqueue({
+      url: `${baseUrl}/b`,
+      filename: 'b.bin'
+    });
+    expect(t1.saveDir).toBe(join(dir, '夸克网盘'));
+    expect(t2.saveDir).toBe(join(dir, '直链下载'));
+
+    await waitFor(() => {
+      const s1 = proxy.list().find((t) => t.id === t1.id)?.status;
+      return s1 === 'probing' || s1 === 'downloading';
+    });
+
+    const pausedCount = await proxy.pauseAll();
+    expect(pausedCount).toBe(2);
+    await waitFor(() => proxy.list().every((t) => t.status === 'paused'));
+
+    // Crash worker -> restarted worker preserves archiveByPan: true in init config
+    controllers[0].crash(1);
+    await waitFor(() => seenInitConfigs.length === 2);
+    expect(seenInitConfigs[1].archiveByPan).toBe(true);
+
+    slow = false;
+    const resumedCount = await proxy.resumeAll();
+    expect(resumedCount).toBe(2);
+    await waitFor(() => proxy.list().every((t) => t.status === 'completed'));
   });
 });

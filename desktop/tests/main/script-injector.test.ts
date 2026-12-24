@@ -216,6 +216,132 @@ describe('script-injector', () => {
       expect(subBundle).toContain('bridge.closeSelf()');
     });
 
+    it('reuses cached bundle body across calls with distinct nonce, panId, and isSubWindow headers', () => {
+      const first = buildInjectionBundle(VENDOR_DIR, {
+        nonce: 'nonce-first-1111',
+        panId: 'baidu',
+        isSubWindow: false
+      });
+      const second = buildInjectionBundle(VENDOR_DIR, {
+        nonce: 'nonce-second-2222',
+        panId: 'quark',
+        isSubWindow: true
+      });
+
+      expect(first).toContain('const __LINKSWIFT_NONCE__ = "nonce-first-1111";');
+      expect(first).toContain('const __PAN_ID__ = "baidu";');
+      expect(first).toContain('const __IS_SUB_WINDOW__ = false;');
+
+      expect(second).toContain('const __LINKSWIFT_NONCE__ = "nonce-second-2222";');
+      expect(second).toContain('const __PAN_ID__ = "quark";');
+      expect(second).toContain('const __IS_SUB_WINDOW__ = true;');
+      expect(second).not.toContain('nonce-first-1111');
+      expect(() => new Function(first)).not.toThrow();
+      expect(() => new Function(second)).not.toThrow();
+    });
+
+    it('uses a single shared throttled WeakMap/WeakSet observer in synced waitForKeyElements', () => {
+      const assets = readVendorAssets(VENDOR_DIR);
+      const startIdx = assets.userscript.indexOf('waitForKeyElements(selectorElem');
+      expect(startIdx).toBeGreaterThan(-1);
+      const fnSection = assets.userscript.slice(startIdx, startIdx + 5500);
+
+      expect(fnSection).toContain('observers: new WeakMap()');
+      expect(fnSection).toContain('processed: new WeakSet()');
+      expect(fnSection).toContain('attributeFilter: ["style"]');
+      expect(fnSection).not.toContain('characterData: true');
+      expect(fnSection).toContain('visibilitychange');
+      expect(fnSection).toContain('removeTaskByKey');
+      expect(fnSection).toContain('querySelectorAll');
+
+      // Exercise the real observer sharing & bWaitOnce teardown behavior in a minimal VM
+      const fnEnd = assets.userscript.indexOf('\n\t\t},', startIdx);
+      expect(fnEnd).toBeGreaterThan(startIdx);
+      const methodSource = assets.userscript.slice(startIdx, fnEnd + 4);
+
+      let observerCount = 0;
+      const observedCalls: Array<Record<string, unknown>> = [];
+      let disconnected = 0;
+      class FakeMutationObserver {
+        cb: () => void;
+        constructor(cb: () => void) {
+          observerCount++;
+          this.cb = cb;
+        }
+        observe(_el: unknown, opts: Record<string, unknown>) {
+          observedCalls.push(opts);
+        }
+        disconnect() {
+          disconnected++;
+        }
+      }
+
+      const nodesA = [{ id: 'a' }];
+      const nodesB = [{ id: 'b' }];
+      const doc = {
+        documentElement: {},
+        hidden: false,
+        addEventListener: () => {},
+        removeEventListener: () => {},
+        querySelectorAll: (sel: string) => (sel === '.ad' ? nodesA : sel === '.once' ? nodesB : [])
+      };
+      const fakeJquery = (x: unknown) => x;
+
+      const ctx = vm.createContext({
+        document: doc,
+        $: fakeJquery,
+        MutationObserver: FakeMutationObserver,
+        WeakMap,
+        WeakSet,
+        Map,
+        Set,
+        Array,
+        Date,
+        Math,
+        String,
+        Boolean,
+        setTimeout,
+        clearTimeout
+      });
+      const host = vm.runInContext(`({ ${methodSource} })`, ctx) as {
+        waitForKeyElements: (
+          sel: string | { nodeType: number },
+          cb: (el: unknown) => boolean | void,
+          once?: boolean,
+          iframe?: string | null,
+          key?: string
+        ) => void;
+      };
+
+      const seenA: unknown[] = [];
+      const seenB: unknown[] = [];
+      host.waitForKeyElements('.ad', (el) => {
+        seenA.push(el);
+      }, true);
+      host.waitForKeyElements('.once', (el) => {
+        seenB.push(el);
+        return true;
+      }, true);
+
+      expect(observerCount).toBe(1);
+      expect(observedCalls[0]).toEqual({ childList: true, subtree: true });
+      expect(seenA).toHaveLength(1);
+      expect(seenB).toHaveLength(1);
+
+      // Baidu theme overrides pass a style node to addStyle before the download menu mounts.
+      const style = { nodeType: 1, toString: () => '[object HTMLStyleElement]' };
+      const seenStyles: unknown[] = [];
+      host.waitForKeyElements(style, (el) => {
+        seenStyles.push(el);
+        return true;
+      }, true);
+      expect(seenStyles).toEqual([style]);
+
+      // Replacing the remaining task with a cancelling task should disconnect the shared observer cleanly
+      host.waitForKeyElements('.ad', () => true, true, null, 'wkfe_0');
+      expect(disconnected).toBeGreaterThanOrEqual(1);
+    });
+
     it('blocks handle.abort() from firing bridge.xhrAbort or opts.onabort after terminal XHR states', () => {
       const tempVendorDir = mkdtempSync(resolve(tmpdir(), 'linkswift-injector-test-'));
       try {

@@ -5,6 +5,7 @@ import {
   DownloadHttpError,
   createPinnedLookup,
   destroyDownloadAgents,
+  filterHeadersForOrigin,
   openHttpStream,
   parseRetryAfterMs,
   probeUrl
@@ -349,5 +350,38 @@ describe('openHttpStream resolvedIp & redirect behavior', () => {
       v6AllResult = addresses;
     });
     expect(v6AllResult).toEqual([{ address: '::1', family: 6 }]);
+  });
+
+  it('preserves Cookie across same-pan HTTPS subdomain redirects while stripping Authorization and cross-site/downgraded cookies', () => {
+    const baseHeaders = {
+      Cookie: '__puus=secret',
+      Authorization: 'Bearer top-secret',
+      'User-Agent': 'QuarkPC'
+    };
+
+    const samePan = filterHeadersForOrigin(
+      baseHeaders,
+      'https://dl-pc-zb.quark.cn/file',
+      'https://pds-dl.quark.cn/real-file'
+    );
+    expect(samePan.Cookie).toBe('__puus=secret');
+    expect(samePan.Authorization).toBeUndefined();
+    expect(samePan['User-Agent']).toBe('QuarkPC');
+
+    const downgraded = filterHeadersForOrigin(
+      baseHeaders,
+      'https://dl-pc-zb.quark.cn/file',
+      'http://pds-dl.quark.cn/real-file'
+    );
+    expect(downgraded.Cookie).toBeUndefined();
+    expect(downgraded.Authorization).toBeUndefined();
+
+    const crossSite = filterHeadersForOrigin(
+      baseHeaders,
+      'https://dl-pc-zb.quark.cn/file',
+      'https://cdn.other.com/real-file'
+    );
+    expect(crossSite.Cookie).toBeUndefined();
+    expect(crossSite.Authorization).toBeUndefined();
   });
 });

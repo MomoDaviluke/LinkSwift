@@ -4,6 +4,7 @@ import { brotliCompressSync, deflateSync, gzipSync } from 'node:zlib';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import {
   GmXhrService,
+  mergeCookieHeaders,
   type CookieBridge,
   type GmXhrEvent,
   type GmXhrRequestPayload
@@ -582,5 +583,40 @@ describe('GmXhrService', () => {
     expect(types).not.toContain('error');
     expect(types).not.toContain('load');
     expect(service.activeCount).toBe(0);
+  });
+
+  it('merges session HttpOnly cookies with explicit Cookie header and preserves non-empty session values on empty explicit entries', async () => {
+    expect(
+      mergeCookieHeaders('__puus=secret; __pugs=real; vis=old', 'vis=1; __pugs=; extra=yes')
+    ).toBe('__puus=secret; __pugs=real; vis=1; extra=yes');
+
+    const { bridge, store } = createMemoryCookieBridge();
+    store.set(
+      primary.baseUrl,
+      new Map([
+        ['__puus', 'http-only-puus'],
+        ['__pugs', 'http-only-pugs'],
+        ['vis', 'old-vis']
+      ])
+    );
+    const service = new GmXhrService(bridge);
+
+    const events = await runXhr(service, {
+      requestId: 'req-cookie-merge',
+      method: 'GET',
+      url: `${primary.baseUrl}/echo`,
+      headers: {
+        Cookie: 'vis=new-vis; __pugs='
+      },
+      responseType: 'json'
+    });
+
+    const load = events.find((e) => e.type === 'load')!;
+    expect(load.status).toBe(200);
+    const parsed = load.responseJson as { headers: Record<string, string> };
+    expect(parsed.headers.cookie).toContain('__puus=http-only-puus');
+    expect(parsed.headers.cookie).toContain('__pugs=http-only-pugs');
+    expect(parsed.headers.cookie).toContain('vis=new-vis');
+    expect(parsed.headers.cookie).not.toContain('vis=old-vis');
   });
 });

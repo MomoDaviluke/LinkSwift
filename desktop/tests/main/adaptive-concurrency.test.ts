@@ -2,6 +2,16 @@ import { describe, expect, it } from 'vitest';
 import { AdaptiveConcurrencyController } from '../../src/main/download/adaptive-concurrency';
 
 describe('AdaptiveConcurrencyController', () => {
+  it.each(['throttle', 'reset_storm'] as const)('can reach 9 from a 32 thread cap after %s', type => {
+    const controller = new AdaptiveConcurrencyController({ enabled: true, maxThreads: 32 });
+    expect(controller.getTargetThreads()).toBe(12);
+    expect(controller.onSample(100_000, {
+      activeWorkers: 12, hasPendingWork: true, speedLimited: false
+    })).toBe(16);
+    expect(controller.onSignal({ type })).toBe(9);
+    expect(controller.getThrottleCount()).toBe(1);
+  });
+
   it('keeps targetThreads fixed at maxThreads and stagger at 0 when disabled', () => {
     let now = 0;
     const controller = new AdaptiveConcurrencyController({

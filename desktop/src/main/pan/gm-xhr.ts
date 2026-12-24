@@ -110,6 +110,46 @@ function formatRawHeaders(rawHeaders: string[]): string {
   return lines.length > 0 ? `${lines.join('\r\n')}\r\n` : '';
 }
 
+function parseCookiePairs(header?: string): Map<string, string> {
+  const map = new Map<string, string>();
+  if (!header) return map;
+  for (const part of header.split(';')) {
+    const trimmed = part.trim();
+    if (!trimmed) continue;
+    const eqIdx = trimmed.indexOf('=');
+    if (eqIdx <= 0) continue;
+    const key = trimmed.slice(0, eqIdx).trim();
+    const value = trimmed.slice(eqIdx + 1).trim();
+    if (!key) continue;
+    map.set(key, value);
+  }
+  return map;
+}
+
+export function mergeCookieHeaders(
+  sessionCookieHeader: string,
+  explicitCookieHeader?: string
+): string {
+  const merged = parseCookiePairs(sanitizeHeaderValue(sessionCookieHeader));
+  const explicit = parseCookiePairs(
+    explicitCookieHeader ? sanitizeHeaderValue(explicitCookieHeader) : undefined
+  );
+
+  for (const [key, value] of explicit.entries()) {
+    if (value !== '') {
+      merged.set(key, value);
+    } else if (!merged.has(key) || !merged.get(key)) {
+      // Preserve non-empty session cookies (e.g. HttpOnly __pugs) when explicit value is empty.
+      continue;
+    }
+  }
+
+  return Array.from(merged.entries())
+    .filter(([, value]) => value !== '')
+    .map(([key, value]) => `${key}=${value}`)
+    .join('; ');
+}
+
 function getHeaderString(value: string | string[] | undefined): string | undefined {
   if (typeof value === 'string') return value;
   if (Array.isArray(value) && value.length > 0) return value[0];
@@ -408,12 +448,28 @@ export class GmXhrService {
           hopHeaders['Content-Length'] = String(bodyBuffer.byteLength);
         }
 
-        if (!anonymous && this.cookieBridge && !hasExplicitCookie && !suppressed.has('cookie')) {
-          const cookieHeader = await this.cookieBridge.getCookieHeader(currentUrl.toString());
+        if (!anonymous && this.cookieBridge && !suppressed.has('cookie')) {
+          const sessionCookieHeader = await this.cookieBridge.getCookieHeader(currentUrl.toString());
           if (state.aborted || state.settled) return;
-          const sanitizedCookie = sanitizeHeaderValue(cookieHeader).trim();
-          if (sanitizedCookie) {
-            hopHeaders.Cookie = sanitizedCookie;
+          if (hasExplicitCookie) {
+            let explicitCookieStr = '';
+            for (const [k, v] of Object.entries(hopHeaders)) {
+              if (k.toLowerCase() === 'cookie') {
+                explicitCookieStr = Array.isArray(v)
+                  ? v.map((item) => String(item ?? '')).join('; ')
+                  : String(v ?? '');
+                delete hopHeaders[k];
+              }
+            }
+            const mergedCookie = mergeCookieHeaders(sessionCookieHeader, explicitCookieStr);
+            if (mergedCookie) {
+              hopHeaders.Cookie = mergedCookie;
+            }
+          } else {
+            const sanitizedCookie = sanitizeHeaderValue(sessionCookieHeader).trim();
+            if (sanitizedCookie) {
+              hopHeaders.Cookie = sanitizedCookie;
+            }
           }
         }
 

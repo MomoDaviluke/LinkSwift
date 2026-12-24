@@ -2,7 +2,9 @@ import { DownloadLog } from './download-log';
 import { randomUUID } from 'node:crypto';
 import { unlink } from 'node:fs/promises';
 import { join } from 'node:path';
+import { resolveArchiveSaveDir } from '../../shared/archive-path';
 import { clamp, MAX_DOWNLOAD_THREADS, sanitizeFilename } from '../../shared/format';
+import { applyPanAcceleration, sanitizeDownloadSourceRef } from '../../shared/pan-acceleration';
 import type {
   DownloadStatus,
   DownloadTaskSnapshot,
@@ -11,6 +13,7 @@ import type {
   SegmentProgress,
   UpdateTaskUrlInput
 } from '../../shared/types';
+import { redactSensitiveHeaders, scrubUrlSecrets } from '../clipboard-watcher';
 import { AtomicJsonWriter, readJsonSafe } from '../store/atomic-json';
 import type { LinkTrace } from '../pan/link-diagnostics';
 import type { DownloadManagerSettingsPatch, IDownloadEngine, LinkOutcome } from './engine-interface';
@@ -28,6 +31,7 @@ export interface DownloadManagerOptions {
   maxConcurrentTasks: number;
   speedLimitBps: number;
   adaptiveConcurrency?: boolean;
+  archiveByPan?: boolean;
   minChunkBytes?: number;
   minSplitRemaining?: number;
   maxRetries?: number;
@@ -144,8 +148,25 @@ function cloneTask(task: DownloadTaskSnapshot): DownloadTaskSnapshot {
     ...task,
     headers: sanitizeHeaders(task.headers),
     mirrorUrls: Array.isArray(task.mirrorUrls) ? [...task.mirrorUrls] : undefined,
+    sourceRef: task.sourceRef ? { ...task.sourceRef } : undefined,
     segments: Array.isArray(task.segments) ? task.segments.map((seg) => ({ ...seg })) : []
   };
+}
+
+function redactTaskForDisk(task: DownloadTaskSnapshot): DownloadTaskSnapshot {
+  const cloned = cloneTask(task);
+  const { headers, changed: headersChanged } = redactSensitiveHeaders(cloned.headers);
+  if (headersChanged) {
+    cloned.headers = headers;
+  }
+  cloned.url = scrubUrlSecrets(cloned.url);
+  if (cloned.finalUrl !== undefined) {
+    cloned.finalUrl = scrubUrlSecrets(cloned.finalUrl);
+  }
+  if (cloned.mirrorUrls !== undefined) {
+    cloned.mirrorUrls = cloned.mirrorUrls.map(scrubUrlSecrets);
+  }
+  return cloned;
 }
 
 export class DownloadManager implements IDownloadEngine {
@@ -162,6 +183,7 @@ export class DownloadManager implements IDownloadEngine {
   private defaultThreads: number;
   private maxConcurrentTasks: number;
   private adaptiveConcurrency: boolean;
+  private archiveByPan: boolean;
 
   private readonly tasks = new Map<string, DownloadTaskSnapshot>();
   private readonly preferSuggestedById = new Map<string, boolean>();
@@ -170,7 +192,7 @@ export class DownloadManager implements IDownloadEngine {
   private readonly taskLocks = new Map<string, Promise<void>>();
 
   private telemetryTimer: ReturnType<typeof setInterval> | null = null;
-  private pausingAll = false;
+  private pausingAllCount = 0;
   private shuttingDown = false;
 
   readonly log?: DownloadLog;
@@ -182,6 +204,7 @@ export class DownloadManager implements IDownloadEngine {
     this.defaultThreads = normalizeThreads(options.defaultThreads, 8);
     this.maxConcurrentTasks = normalizeMaxConcurrent(options.maxConcurrentTasks, 2);
     this.adaptiveConcurrency = options.adaptiveConcurrency ?? true;
+    this.archiveByPan = Boolean(options.archiveByPan);
     this.rateLimiter = new TokenBucketRateLimiter(
       typeof options.speedLimitBps === 'number' && Number.isFinite(options.speedLimitBps)
         ? options.speedLimitBps
@@ -215,28 +238,34 @@ export class DownloadManager implements IDownloadEngine {
     }
     validateHttpUrl(input.url);
 
+    const accelerated = applyPanAcceleration(input, this.defaultThreads);
     const now = Date.now();
     const id = randomUUID();
-    const saveDir = input.saveDir?.trim() || this.defaultDownloadDir;
-    const explicitFilename = input.filename?.trim();
-    const rawName = explicitFilename || extractFilenameFromUrl(input.url) || 'download';
+    const explicitSaveDir = accelerated.saveDir?.trim();
+    const saveDir = explicitSaveDir
+      ? explicitSaveDir
+      : resolveArchiveSaveDir(this.defaultDownloadDir, accelerated.panId, this.archiveByPan);
+    const explicitFilename = accelerated.filename?.trim();
+    const rawName = explicitFilename || extractFilenameFromUrl(accelerated.url) || 'download';
     const filename = sanitizeFilename(rawName, 'download');
-    const threads = normalizeThreads(input.threads, this.defaultThreads);
-    const mirrorUrls = normalizeMirrorUrls(input.mirrorUrls);
+    const threads = normalizeThreads(accelerated.threads, this.defaultThreads);
+    const mirrorUrls = normalizeMirrorUrls(accelerated.mirrorUrls);
+    const sourceRef = sanitizeDownloadSourceRef(accelerated.sourceRef, accelerated.panId);
     const totalBytes =
-      typeof input.size === 'number' && Number.isFinite(input.size) && input.size >= 0
-        ? Math.floor(input.size)
+      typeof accelerated.size === 'number' && Number.isFinite(accelerated.size) && accelerated.size >= 0
+        ? Math.floor(accelerated.size)
         : -1;
 
     const snapshot: DownloadTaskSnapshot = {
       id,
-      url: input.url,
+      url: accelerated.url,
       source,
       filename,
       saveDir,
       targetPath: join(saveDir, filename),
-      headers: sanitizeHeaders(input.headers),
-      panId: input.panId,
+      headers: sanitizeHeaders(accelerated.headers),
+      panId: accelerated.panId,
+      ...(sourceRef ? { sourceRef } : {}),
       ...(mirrorUrls ? { mirrorUrls } : {}),
       status: 'queued',
       totalBytes,
@@ -246,6 +275,7 @@ export class DownloadManager implements IDownloadEngine {
       threads,
       supportsRange: false,
       segments: [],
+      controlEpoch: 0,
       createdAt: now,
       updatedAt: now
     };
@@ -283,6 +313,7 @@ export class DownloadManager implements IDownloadEngine {
         return false;
       }
 
+      task.controlEpoch = (task.controlEpoch ?? 0) + 1;
       task.status = 'queued';
       task.errorMessage = undefined;
       task.updatedAt = Date.now();
@@ -315,6 +346,7 @@ export class DownloadManager implements IDownloadEngine {
         task.completedAt = undefined;
       }
 
+      task.controlEpoch = (task.controlEpoch ?? 0) + 1;
       task.status = 'queued';
       task.errorMessage = undefined;
       task.speedBps = 0;
@@ -336,6 +368,7 @@ export class DownloadManager implements IDownloadEngine {
       if (this.shuttingDown) return null;
       const task = this.tasks.get(input.id);
       if (!task || task.status === 'completed') return null;
+      if (input.expectedStatus && task.status !== input.expectedStatus) return null;
 
       validateHttpUrl(input.url);
       this.removeFromQueue(input.id);
@@ -362,6 +395,7 @@ export class DownloadManager implements IDownloadEngine {
 
       const current = this.tasks.get(input.id);
       if (!current || current.status === 'completed') return null;
+      if (input.expectedStatus && current.status !== input.expectedStatus) return null;
 
       if (current.status === 'canceled') {
         current.downloadedBytes = 0;
@@ -520,6 +554,9 @@ export class DownloadManager implements IDownloadEngine {
     if (typeof settings.adaptiveConcurrency === 'boolean') {
       this.adaptiveConcurrency = settings.adaptiveConcurrency;
     }
+    if (typeof settings.archiveByPan === 'boolean') {
+      this.archiveByPan = settings.archiveByPan;
+    }
     this.schedule();
   }
 
@@ -527,20 +564,60 @@ export class DownloadManager implements IDownloadEngine {
     this.log?.link(trace, outcome);
   }
 
-  async pauseAll(): Promise<void> {
-    this.pausingAll = true;
+  async pauseAll(): Promise<number> {
+    this.pausingAllCount++;
+    let pausedCount = 0;
     try {
-      await this.pauseAllTasksInternal();
+      pausedCount = await this.pauseAllTasksInternal();
       this.syncTelemetryTimer();
       this.emitTelemetry();
-      await this.stateWriter.write(this.list());
+      await this.stateWriter.write(this.listForDisk());
       await this.stateWriter.flush();
+      return pausedCount;
     } finally {
-      this.pausingAll = false;
-      if (!this.shuttingDown) {
+      this.pausingAllCount = Math.max(0, this.pausingAllCount - 1);
+      if (!this.shuttingDown && this.pausingAllCount === 0) {
         this.schedule();
       }
     }
+  }
+
+  async resumeAll(): Promise<number> {
+    if (this.shuttingDown) return 0;
+
+    const candidateIds: string[] = [];
+    for (const [id, task] of this.tasks.entries()) {
+      if (task.status === 'paused') {
+        candidateIds.push(id);
+      }
+    }
+
+    let resumedCount = 0;
+    await Promise.allSettled(
+      candidateIds.map((id) =>
+        this.withTaskLock(id, async () => {
+          if (this.shuttingDown) return;
+          const task = this.tasks.get(id);
+          if (!task || task.status !== 'paused') return;
+
+          task.controlEpoch = (task.controlEpoch ?? 0) + 1;
+          task.status = 'queued';
+          task.errorMessage = undefined;
+          task.updatedAt = Date.now();
+          if (!this.queue.includes(id)) {
+            this.queue.push(id);
+          }
+          resumedCount++;
+        })
+      )
+    );
+
+    if (resumedCount > 0) {
+      this.schedulePersist();
+      this.emitTelemetry();
+      this.schedule();
+    }
+    return resumedCount;
   }
 
   async shutdown(): Promise<void> {
@@ -549,22 +626,32 @@ export class DownloadManager implements IDownloadEngine {
     await this.pauseAllTasksInternal();
     this.stopTelemetryTimer();
     destroyDownloadAgents();
-    await this.stateWriter.write(this.list());
+    await this.stateWriter.write(this.listForDisk());
     await this.stateWriter.flush();
     await this.log?.flush();
   }
 
-  private async pauseAllTasksInternal(): Promise<void> {
+  private async pauseAllTasksInternal(): Promise<number> {
     const targetIds = new Set<string>([...this.queue, ...this.activeRunners.keys()]);
+    for (const [id, task] of this.tasks.entries()) {
+      if (PAUSABLE_STATUSES.has(task.status)) {
+        targetIds.add(id);
+      }
+    }
     this.queue.length = 0;
 
+    let pausedCount = 0;
     await Promise.allSettled(
       Array.from(targetIds, (id) =>
         this.withTaskLock(id, async () => {
-          await this.pauseTaskUnlocked(id);
+          const res = await this.pauseTaskUnlocked(id);
+          if (res.ok && res.changed) {
+            pausedCount++;
+          }
         })
       )
     );
+    return pausedCount;
   }
 
   private async pauseTaskUnlocked(id: string): Promise<{ ok: boolean; changed: boolean }> {
@@ -588,11 +675,15 @@ export class DownloadManager implements IDownloadEngine {
         this.activeRunners.delete(id);
       }
       if (this.tasks.has(id)) {
+        if (pausedSnap.status === 'paused') {
+          pausedSnap.controlEpoch = (pausedSnap.controlEpoch ?? task.controlEpoch ?? 0) + 1;
+        }
         this.tasks.set(id, pausedSnap);
       }
-      return { ok: pausedSnap.status !== 'completed', changed: true };
+      return { ok: pausedSnap.status === 'paused', changed: true };
     }
 
+    task.controlEpoch = (task.controlEpoch ?? 0) + 1;
     task.status = 'paused';
     this.log?.write(task, task.status);
     task.speedBps = 0;
@@ -678,6 +769,8 @@ export class DownloadManager implements IDownloadEngine {
         typeof rec.createdAt === 'number' && Number.isFinite(rec.createdAt) ? rec.createdAt : now;
       const updatedAt =
         typeof rec.updatedAt === 'number' && Number.isFinite(rec.updatedAt) ? rec.updatedAt : now;
+      const panId = typeof rec.panId === 'string' ? (rec.panId as DownloadTaskSnapshot['panId']) : undefined;
+      const sourceRef = sanitizeDownloadSourceRef(rec.sourceRef, panId);
 
       const restored: DownloadTaskSnapshot = {
         id: rec.id,
@@ -687,8 +780,9 @@ export class DownloadManager implements IDownloadEngine {
         saveDir,
         targetPath,
         headers,
-        panId: typeof rec.panId === 'string' ? (rec.panId as DownloadTaskSnapshot['panId']) : undefined,
+        panId,
         source: rec.source === 'script' || rec.source === 'direct' || rec.source === 'browser' ? rec.source : undefined,
+        ...(sourceRef ? { sourceRef } : {}),
         ...(mirrorUrls ? { mirrorUrls } : {}),
         status: rawStatus,
         totalBytes,
@@ -704,7 +798,11 @@ export class DownloadManager implements IDownloadEngine {
         completedAt:
           typeof rec.completedAt === 'number' && Number.isFinite(rec.completedAt)
             ? rec.completedAt
-            : undefined
+            : undefined,
+        controlEpoch:
+          typeof rec.controlEpoch === 'number' && Number.isFinite(rec.controlEpoch)
+            ? Math.max(0, Math.floor(rec.controlEpoch))
+            : 0
       };
 
       if (INTERRUPTED_STATUSES.has(restored.status)) {
@@ -724,7 +822,7 @@ export class DownloadManager implements IDownloadEngine {
   }
 
   private schedule(): void {
-    if (this.shuttingDown || this.pausingAll) return;
+    if (this.shuttingDown || this.pausingAllCount > 0) return;
 
     while (this.activeRunners.size < this.maxConcurrentTasks && this.queue.length > 0) {
       const nextId = this.queue.shift()!;
@@ -801,8 +899,12 @@ export class DownloadManager implements IDownloadEngine {
     await unlink(metaPath).catch(() => undefined);
   }
 
+  private listForDisk(): DownloadTaskSnapshot[] {
+    return Array.from(this.tasks.values(), (task) => redactTaskForDisk(task));
+  }
+
   private schedulePersist(): void {
-    void this.stateWriter.scheduleWrite(() => this.list()).catch(() => undefined);
+    void this.stateWriter.scheduleWrite(() => this.listForDisk()).catch(() => undefined);
   }
 
   private hasActiveTasks(): boolean {

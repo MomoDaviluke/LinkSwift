@@ -13,7 +13,11 @@ export interface TransferMetrics {
   writeP95Ms?: number;
 }
 
+type LogEvent = 'concurrency' | 'retry' | 'sample' | 'probe' | DownloadTaskSnapshot['status'];
+
 type Details = {
+  reason?: 'throttle' | 'reset_storm' | 'ramp_up';
+  previousTarget?: number;
   operation?: string;
   source?: 'script' | 'browser' | 'direct';
   phase?: 'probe' | 'segment' | 'single';
@@ -24,6 +28,17 @@ type Details = {
   streams?: number;
   peakStreams?: number;
   streamBps?: number[];
+  transferring?: number;
+  requestAttempts?: number;
+  responses?: number;
+  acceptedStreams?: number;
+  http403?: number;
+  http429?: number;
+  http503?: number;
+  resetCount?: number;
+  timeoutCount?: number;
+  elapsedMs?: number;
+  averageBps?: number;
   targetThreads?: number;
   endpoints?: number;
   throttleCount?: number;
@@ -56,7 +71,7 @@ export class DownloadLog {
     this.append({ event: 'resolve', pan: 'quark', ...trace, ...outcome });
   }
 
-  write(task: DownloadTaskSnapshot, event: 'retry' | 'sample' | 'probe' | DownloadTaskSnapshot['status'],
+  write(task: DownloadTaskSnapshot, event: LogEvent,
     details: Details = {}): void {
     const {
       error,
@@ -117,7 +132,9 @@ export class TransferLog {
   private retries = 0;
   private transferring?: number;
   private lastSample = performance.now();
-  private hasEmittedSample = false;
+  private startedAt = this.lastSample;
+  private startBytes = 0;
+  private counts = this.emptyCounts();
   private metricsProvider?: () => TransferMetrics;
 
   constructor(private readonly log: DownloadLog, private readonly task: DownloadTaskSnapshot) {}
@@ -142,7 +159,36 @@ export class TransferLog {
     }
   }
 
+  private emptyCounts() {
+    return { requestAttempts: 0, responses: 0, acceptedStreams: 0, http403: 0, http429: 0,
+      http503: 0, resetCount: 0, timeoutCount: 0 };
+  }
+
+  beginTransfer(): void {
+    this.startedAt = this.lastSample = performance.now();
+    this.startBytes = this.task.downloadedBytes;
+    this.counts = this.emptyCounts();
+    this.transferring = undefined;
+    this.peak = 0;
+  }
+
+  // One logical data request excludes probes and intermediate redirect hops.
+  requestStarted(): void {
+    this.counts.requestAttempts++;
+  }
+
+  responseReceived(status: number): void {
+    this.counts.responses++;
+    if (status === 403 || status === 429 || status === 503) this.counts[`http${status}`]++;
+  }
+
+  networkError(code: string): void {
+    if (code === 'ECONNRESET') this.counts.resetCount++;
+    if (code === 'ETIMEDOUT') this.counts.timeoutCount++;
+  }
+
   track(response: IncomingMessage, bytes: () => number): void {
+    this.counts.acceptedStreams++;
     this.streams.set(response, { bytes, last: bytes(), time: performance.now() });
     this.peak = Math.max(this.peak, this.streams.size);
     response.once('close', () => this.streams.delete(response));
@@ -152,7 +198,7 @@ export class TransferLog {
     const now = performance.now();
     if (!force && now - this.lastSample < 2000) return;
     this.lastSample = now;
-    this.hasEmittedSample = true;
+    const elapsedMs = Math.max(1, Math.round(now - this.startedAt));
     const streamBps = Array.from(this.streams.values(), stream => {
       const bytes = stream.bytes();
       const speed = Math.max(0, bytes - stream.last) * 1000 / Math.max(1, now - stream.time);
@@ -161,16 +207,14 @@ export class TransferLog {
       return Math.round(speed);
     });
     this.transferring = streamBps.filter(bps => bps > 0).length;
-    this.record('sample', { limitBps, streamBps, ...sanitizeMetrics(this.metricsProvider?.()) });
+    this.record('sample', {
+      limitBps, streamBps, transferring: this.transferring, ...this.counts, elapsedMs,
+      averageBps: Math.round(Math.max(0, this.task.downloadedBytes - this.startBytes) * 1000 / elapsedMs),
+      ...sanitizeMetrics(this.metricsProvider?.())
+    });
   }
 
-  flushFinalSample(limitBps: number): void {
-    if (!this.hasEmittedSample) {
-      this.sample(limitBps, true);
-    }
-  }
-
-  record(event: 'retry' | 'sample' | 'probe' | DownloadTaskSnapshot['status'], details: Details): void {
+  record(event: LogEvent, details: Details): void {
     if (event === 'retry') this.retries++;
     this.log.write(this.task, event, { streams: this.streams.size, peakStreams: this.peak, ...details });
   }

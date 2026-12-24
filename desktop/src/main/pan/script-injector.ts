@@ -137,6 +137,7 @@ function readRequiredAsset(vendorDir: string, filename: string): string {
 }
 
 const assetCache = new Map<string, VendorAssets>();
+const bundleBodyCache = new Map<string, { suffix: string }>();
 
 export function readVendorAssets(vendorDir: string): VendorAssets {
   const normalizedDir = resolve(vendorDir);
@@ -174,19 +175,19 @@ export function buildInjectionBundle(
   vendorDir: string,
   options: BuildInjectionBundleOptions
 ): string {
-  const assets = readVendorAssets(vendorDir);
-  const strippedUserscript = stripUserScriptHeader(assets.userscript);
+  const normalizedDir = resolve(vendorDir);
   const nonceLiteral = escapeJsStringLiteral(options.nonce);
   const panIdLiteral = options.panId ? escapeJsStringLiteral(options.panId) : 'null';
   const isSubWindowLiteral = options.isSubWindow === true ? 'true' : 'false';
-  const swalLightLiteral = escapeJsStringLiteral(assets.sweetalert2Css);
-  const swalDarkLiteral = escapeJsStringLiteral(assets.sweetalert2DarkCss);
 
-  return `(function() {
-  const __LINKSWIFT_NONCE__ = ${nonceLiteral};
-  const __PAN_ID__ = ${panIdLiteral};
-  const __IS_SUB_WINDOW__ = ${isSubWindowLiteral};
-
+  let cachedBody = bundleBodyCache.get(normalizedDir);
+  if (!cachedBody) {
+    const assets = readVendorAssets(normalizedDir);
+    const strippedUserscript = stripUserScriptHeader(assets.userscript);
+    const swalLightLiteral = escapeJsStringLiteral(assets.sweetalert2Css);
+    const swalDarkLiteral = escapeJsStringLiteral(assets.sweetalert2DarkCss);
+    cachedBody = {
+      suffix: `
   const __bootstrap = window.__LINKSWIFT_BRIDGE_BOOTSTRAP__;
   const bridge = __bootstrap && typeof __bootstrap.claim === 'function'
     ? __bootstrap.claim(__LINKSWIFT_NONCE__)
@@ -245,7 +246,7 @@ export function buildInjectionBundle(
       icon: ''
     },
     scriptHandler: 'LinkSwift Desktop',
-    version: '1.0.0'
+    version: '2.0.0'
   };
 
   function GM_getValue(key, defaultValue) {
@@ -650,16 +651,50 @@ export function buildInjectionBundle(
         let canceled = false;
         let settled = false;
         let unsubscribe = null;
+        let unsubscribeRefresh = null;
         let rejectFn = null;
+
+        let sourceRef;
+        if (
+          __PAN_ID__ === 'baidu' &&
+          extra &&
+          extra.index !== undefined &&
+          SL.temp &&
+          Array.isArray(SL.temp.files) &&
+          SL.temp.files[0] &&
+          typeof SL.temp.files[0] === 'object'
+        ) {
+          const file = SL.temp.files[0][Number(extra.index)];
+          const rawFsId = file && (typeof file.fs_id === 'number' || typeof file.fs_id === 'string')
+            ? String(file.fs_id)
+            : '';
+          if (/^[0-9]{1,24}$/.test(rawFsId)) {
+            sourceRef = {
+              panId: 'baidu',
+              fileId: rawFsId,
+              scope: SL.temp.page === 'share' ? 'share' : 'drive'
+            };
+          }
+        }
+        const autoRecoverable = __PAN_ID__ === 'baidu' && !!sourceRef && sourceRef.scope === 'drive';
+        const canWaitForRefresh = autoRecoverable && typeof bridge.onLinkRefresh === 'function';
+
+        const cleanupSubscriptions = () => {
+          if (unsubscribe) {
+            unsubscribe();
+            unsubscribe = null;
+          }
+          if (unsubscribeRefresh) {
+            unsubscribeRefresh();
+            unsubscribeRefresh = null;
+          }
+        };
 
         const abortHandle = {
           abort: function() {
             if (canceled) return;
             canceled = true;
-            if (unsubscribe) {
-              unsubscribe();
-              unsubscribe = null;
-            }
+            cleanupSubscriptions();
             if (taskId) {
               void bridge.cancelDownload(taskId);
             }
@@ -676,6 +711,16 @@ export function buildInjectionBundle(
 
         const promise = new Promise((resolve, reject) => {
           rejectFn = reject;
+
+          const handleLinkRefresh = (event) => {
+            if (!event || settled || !canWaitForRefresh) return;
+            if (event.outcome !== 'exhausted' && event.outcome !== 'aborted') return;
+            settled = true;
+            cleanupSubscriptions();
+            reject(new Error(event.outcome === 'aborted'
+              ? '下载任务已被取消或移除，请重新发起下载'
+              : '下载直链刷新失败，请重新打开网盘页面后重试'));
+          };
 
           const handleSnapshot = (snap) => {
             if (!snap || settled) return;
@@ -700,10 +745,7 @@ export function buildInjectionBundle(
 
             if (snap.status === 'completed') {
               settled = true;
-              if (unsubscribe) {
-                unsubscribe();
-                unsubscribe = null;
-              }
+              cleanupSubscriptions();
               resolve({
                 status: 200,
                 statusText: 'OK',
@@ -714,12 +756,15 @@ export function buildInjectionBundle(
               return;
             }
 
+            if (snap.status === 'expired' && canWaitForRefresh) {
+              // The main-process refresh coordinator keeps this task alive until it either
+              // resumes downloading or emits a terminal exhausted/aborted event.
+              return;
+            }
+
             if (snap.status === 'error' || snap.status === 'canceled' || snap.status === 'expired') {
               settled = true;
-              if (unsubscribe) {
-                unsubscribe();
-                unsubscribe = null;
-              }
+              cleanupSubscriptions();
               reject(new Error(snap.errorMessage || ('Download ' + snap.status)));
             }
           };
@@ -731,7 +776,8 @@ export function buildInjectionBundle(
             size: sizeNum,
             headers: cleanHeaders,
             linkTrace: extra?.linkTrace,
-            panId: __PAN_ID__ || undefined
+            panId: __PAN_ID__ || undefined,
+            ...(sourceRef ? { sourceRef: sourceRef } : {})
           }).then((initialSnap) => {
             taskId = initialSnap.id;
             if (canceled) {
@@ -743,6 +789,9 @@ export function buildInjectionBundle(
               return;
             }
             unsubscribe = bridge.onTaskProgress(taskId, handleSnapshot);
+            if (canWaitForRefresh) {
+              unsubscribeRefresh = bridge.onLinkRefresh(taskId, handleLinkRefresh);
+            }
             handleSnapshot(initialSnap);
           }).catch((err) => {
             if (!settled) {
@@ -760,5 +809,14 @@ export function buildInjectionBundle(
     bridge.notifyScriptReady();
   })();
 }).call(window);
-`;
+`
+    };
+    bundleBodyCache.set(normalizedDir, cachedBody);
+  }
+
+  return `(function() {
+  const __LINKSWIFT_NONCE__ = ${nonceLiteral};
+  const __PAN_ID__ = ${panIdLiteral};
+  const __IS_SUB_WINDOW__ = ${isSubWindowLiteral};
+${cachedBody.suffix}`;
 }

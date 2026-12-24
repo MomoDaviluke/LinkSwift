@@ -20,6 +20,12 @@ function makeTempDir(): string {
   return dir;
 }
 
+async function readEvents(log: DownloadLog, dir: string) {
+  await log.flush();
+  return readFileSync(join(dir, 'download.jsonl'), 'utf8').trim().split('\n')
+    .map(line => JSON.parse(line) as Record<string, unknown>);
+}
+
 function makeDeterministicBuffer(size: number, seed = 0x51): Buffer {
   const buf = Buffer.allocUnsafe(size);
   let state = seed >>> 0;
@@ -555,6 +561,7 @@ describe('TaskRunner', () => {
 
     // 2. 403 immediately marks expired, preserves .part/.meta.json, and updateUrl resumes cleanly
     const expireId = 'expire-403';
+    const log = new DownloadLog(dir);
     const expireRunner = new TaskRunner(
       makeTaskSnapshot({
         id: expireId,
@@ -563,7 +570,7 @@ describe('TaskRunner', () => {
         saveDir: dir,
         threads: 4
       }),
-      { minChunkBytes: 256 * 1024, baseRetryDelayMs: 20 }
+      { minChunkBytes: 256 * 1024, baseRetryDelayMs: 20, log }
     );
     const expiredSnap = await expireRunner.start();
     expect(expiredSnap.status).toBe('expired');
@@ -575,6 +582,11 @@ describe('TaskRunner', () => {
     const resumedSnap = await expireRunner.start();
     expect(resumedSnap.status).toBe('completed');
     expect(fileSha256(resumedSnap.targetPath)).toBe(expectedHash);
+    const events = await readEvents(log, dir);
+    const samples = events.filter(event => event.event === 'sample');
+    expect(events[events.findIndex(row => row.event === 'expired') - 1]?.event).toBe('sample');
+    expect(samples.some(row => Number(row.http403) > 0)).toBe(true);
+    expect(samples.at(-1)?.http403).toBe(0);
   });
 
   it('downloads two concurrent tasks with identical filenames without conflict into same.bin and same (1).bin', async () => {
@@ -1354,6 +1366,8 @@ describe('TaskRunner', () => {
   });
 
   it('reduces concurrency on HTTP 429 with Retry-After and completes with intact SHA-256', async () => {
+    const logDir = makeTempDir();
+    const log = new DownloadLog(logDir);
     const data = makeDeterministicBuffer(1024 * 1024, 0x103);
     const expectedHash = sha256(data);
     let activeRangeStreams = 0;
@@ -1396,6 +1410,7 @@ describe('TaskRunner', () => {
         threads: 6
       }),
       {
+        log,
         minChunkBytes: 128 * 1024,
         baseRetryDelayMs: 20,
         adaptiveConcurrency: true
@@ -1405,6 +1420,12 @@ describe('TaskRunner', () => {
     const snap = await runner.start();
 
     expect(rateLimited429Count).toBeGreaterThan(0);
+    const events = await readEvents(log, logDir);
+    expect(events.filter(row => row.event === 'sample').at(-1)?.http429).toBe(rateLimited429Count);
+    expect(events.find(row => row.event === 'downloading')?.targetThreads).toBe(6);
+    expect(events).toContainEqual(expect.objectContaining({
+      event: 'concurrency', reason: 'throttle', http: 429, previousTarget: 6, targetThreads: 3
+    }));
     expect(snap.status).toBe('completed');
     expect(snap.throttleCount).toBeGreaterThanOrEqual(1);
     expect(snap.activeTargetThreads).toBeDefined();
@@ -1717,7 +1738,67 @@ describe('TaskRunner', () => {
     }
   });
 
+  it.each([true, false])('bounds repeated resets by confirmed range progress (%s)', async progress => {
+    const data = makeDeterministicBuffer(512 * 1024);
+    const starts: number[] = [];
+    const { baseUrl } = await startServer((req, res) => {
+      const range = req.headers.range!;
+      if (range === 'bytes=0-0' || starts.length >= 8) return serveRangeData(data, req, res);
+      const start = Number(range.split(/[=-]/)[1]);
+      starts.push(start);
+      if (!progress) return void req.socket.resetAndDestroy();
+      res.writeHead(206, {
+        'Content-Range': `bytes ${start}-${data.length - 1}/${data.length}`,
+        'Content-Length': data.length - start
+      });
+      res.write(data.subarray(start, start + 32768));
+      setTimeout(() => res.destroy(), 15);
+    });
+    const runner = new TaskRunner(makeTaskSnapshot({
+      id: 'partial-reset', url: baseUrl, filename: 'partial.bin', saveDir: makeTempDir(), threads: 1
+    }), { maxRetries: 2, baseRetryDelayMs: 5, minChunkBytes: data.length });
+    const snap = await runner.start();
+    if (!progress) {
+      expect(starts).toEqual([0, 0, 0]);
+      expect(snap.status).toBe('error');
+      return;
+    }
+    expect(snap.status, snap.errorMessage).toBe('completed');
+    expect(starts).toEqual(Array.from({ length: 8 }, (_, i) => i * 32768));
+    expect(fileSha256(snap.targetPath)).toBe(sha256(data));
+  });
+
+
+  it('honors a lower target before reconnecting workers already in retry delay', async () => {
+    const data = makeDeterministicBuffer(1024 * 1024);
+    const first: IncomingMessage[] = [];
+    let active = 0;
+    let peak = 0;
+    const { baseUrl } = await startServer((req, res) => {
+      if (req.headers.range === 'bytes=0-0') return serveRangeData(data, req, res);
+      if (first.length < 4) {
+        first.push(req);
+        if (first.length === 4) first.forEach(r => r.socket.resetAndDestroy());
+        return;
+      }
+      peak = Math.max(peak, ++active);
+      res.once('close', () => { active--; });
+      serveRangeData(data, req, res, { chunkSize: 32768, chunkDelayMs: 10 });
+    });
+    const runner = new TaskRunner(makeTaskSnapshot({
+      id: 'retry-limit', url: baseUrl, filename: 'retry.bin', saveDir: makeTempDir(), threads: 4
+    }), { adaptiveConcurrency: true, baseRetryDelayMs: 60, minChunkBytes: 128 * 1024 });
+    const snap = await runner.start();
+    expect(snap.status).toBe('completed');
+    expect(snap.activeTargetThreads).toBe(2);
+    expect(peak).toBeLessThanOrEqual(2);
+    expect(fileSha256(snap.targetPath)).toBe(sha256(data));
+  });
+
+
   it('triggers concurrency backoff on reset_storm (>=3 ECONNRESET within 5s) and completes with valid SHA-256', async () => {
+    const logDir = makeTempDir();
+    const log = new DownloadLog(logDir);
     const data = makeDeterministicBuffer(1024 * 1024, 0x109);
     const expectedHash = sha256(data);
     let resetCount = 0;
@@ -1747,6 +1828,7 @@ describe('TaskRunner', () => {
         threads: 6
       }),
       {
+        log,
         minChunkBytes: 128 * 1024,
         baseRetryDelayMs: 20,
         maxRetries: 6,
@@ -1757,6 +1839,16 @@ describe('TaskRunner', () => {
     const snap = await runner.start();
 
     expect(resetCount).toBe(4);
+    const events = await readEvents(log, logDir);
+    expect(events).toContainEqual(expect.objectContaining({
+      event: 'concurrency', reason: 'reset_storm', previousTarget: 6, targetThreads: 3
+    }));
+    const sample = events.filter(event => event.event === 'sample').at(-1)!;
+    expect(sample.resetCount).toBe(4);
+    expect(sample.requestAttempts).toBe(Number(sample.responses) + resetCount);
+    expect(sample.acceptedStreams).toBe(sample.responses);
+    expect(sample.acceptedStreams).toBeGreaterThan(0);
+    expect(sample.averageBps).toBeGreaterThan(0);
     expect(snap.status).toBe('completed');
     expect(snap.activeTargetThreads).toBeDefined();
     expect(snap.activeTargetThreads!).toBeLessThan(6);

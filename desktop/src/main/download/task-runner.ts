@@ -8,6 +8,7 @@ import {
   sanitizeFilename
 } from '../../shared/format';
 import type { DownloadTaskSnapshot, SegmentProgress } from '../../shared/types';
+import { scrubUrlSecrets } from '../clipboard-watcher';
 import { AtomicJsonWriter, readJsonSafe } from '../store/atomic-json';
 import {
   DEFAULT_MIN_CHUNK_BYTES,
@@ -72,6 +73,7 @@ interface TaskMetaFile {
 }
 
 const DEFAULT_MAX_RETRIES = 6;
+const RETRY_PROGRESS_BYTES = 64 * 1024;
 const DEFAULT_BASE_RETRY_DELAY_MS = 300;
 const DEFAULT_META_FLUSH_INTERVAL_MS = 2500;
 const PROGRESS_EMIT_INTERVAL_MS = 40;
@@ -422,6 +424,8 @@ export class TaskRunner {
   private speedTimer: ReturnType<typeof setInterval> | null = null;
   private lastSpeedSampleBytes = 0;
   private lastSpeedSampleTime = 0;
+  private downloadStartedAtMs = 0;
+  private lastStealScaleAtMs = 0;
 
   constructor(initialSnapshot: DownloadTaskSnapshot, options: TaskRunnerOptions = {}) {
     this.snapshot = cloneSnapshot(initialSnapshot);
@@ -533,11 +537,24 @@ export class TaskRunner {
     return false;
   }
 
+  private applyBackoff(error?: DownloadHttpError | ConcurrentLimitThrottleError): void {
+    const previousTarget = this.controller.getTargetThreads();
+    const targetThreads = this.controller.onSignal(error
+      ? { type: 'throttle', retryAfterMs: error.retryAfterMs }
+      : { type: 'reset_storm' });
+    if (targetThreads !== previousTarget) {
+      this.log?.record('concurrency', {
+        reason: error ? 'throttle' : 'reset_storm', http: error?.statusCode, previousTarget, targetThreads
+      });
+    }
+  }
+
   private recordResetStormError(err: unknown): void {
     const code = (err as NodeJS.ErrnoException | null | undefined)?.code;
     if (typeof code !== 'string' || !RESET_STORM_CODES.has(code)) {
       return;
     }
+    this.log?.networkError(code);
     const now = Date.now();
     this.resetStormTimestamps.push(now);
     const cutoff = now - RESET_STORM_WINDOW_MS;
@@ -545,7 +562,7 @@ export class TaskRunner {
       this.resetStormTimestamps.shift();
     }
     if (this.resetStormTimestamps.length >= RESET_STORM_THRESHOLD) {
-      this.controller.onSignal({ type: 'reset_storm' });
+      this.applyBackoff();
       this.resetStormTimestamps.length = 0;
     }
   }
@@ -798,6 +815,7 @@ export class TaskRunner {
         return await this.handleInterrupted(true);
       }
 
+      this.stopSpeedSampler();
       await this.waitAndCloseFileHandle(true);
       this.normalizeActiveSegmentsToPending();
 
@@ -913,7 +931,6 @@ export class TaskRunner {
   }
 
   private async finalizeCompleted(): Promise<DownloadTaskSnapshot> {
-    this.log?.flushFinalSample(this.rateLimiter?.getLimit() ?? 0);
     this.stopSpeedSampler();
     this.stopWatchdog();
     this.wakeWorkers();
@@ -1169,6 +1186,8 @@ export class TaskRunner {
     }
 
     this.activeDownloadSignal = signal;
+    this.downloadStartedAtMs = performance.now();
+    this.lastStealScaleAtMs = this.downloadStartedAtMs;
     const initialCap = Math.max(1, pendingCount);
     this.ensureWorkers(signal, initialCap);
 
@@ -1277,6 +1296,7 @@ export class TaskRunner {
     const failedEndpointIds = new Set<string>();
     let lastError: unknown;
     let attempt = 0;
+    let retryCheckpoint = this.persistedDownloaded.get(seg.index) ?? 0;
     let throttleRetries = 0;
     let provisional403Retries = 0;
     const maxThrottleRetries = Math.max(this.maxRetries * 4, 24);
@@ -1287,6 +1307,12 @@ export class TaskRunner {
         throw createAbortError(signal.reason);
       }
 
+      // Other workers can lower the target while this segment waits to retry.
+      if (this.tryYieldWorkerSlotForScaleDown(releaseSlot)) {
+        seg.state = 'pending';
+        this.emitSnapshot(false);
+        return true;
+      }
       const confirmedBeforeAttempt = this.persistedDownloaded.get(seg.index) ?? 0;
       seg.downloaded = confirmedBeforeAttempt;
       this.recalcDownloadedBytes();
@@ -1348,7 +1374,7 @@ export class TaskRunner {
           }
           failedEndpointIds.add(candidate.id);
           this.endpointPool.reportThrottle(candidate.id, err.retryAfterMs);
-          this.controller.onSignal({ type: 'throttle', retryAfterMs: err.retryAfterMs });
+          this.applyBackoff(err);
 
           // If we are above target concurrency, release segment cleanly back to pending and exit worker
           if (this.tryYieldWorkerSlotForScaleDown(releaseSlot)) {
@@ -1429,7 +1455,7 @@ export class TaskRunner {
         if (isThrottleStatus) {
           failedEndpointIds.add(candidate.id);
           this.endpointPool.reportThrottle(candidate.id, err.retryAfterMs);
-          this.controller.onSignal({ type: 'throttle', retryAfterMs: err.retryAfterMs });
+          this.applyBackoff(err);
           if (this.tryYieldWorkerSlotForScaleDown(releaseSlot)) {
             seg.state = 'pending';
             this.emitSnapshot(false);
@@ -1440,6 +1466,13 @@ export class TaskRunner {
           this.endpointPool.reportFailure(candidate.id);
         }
 
+        // Count consecutive stalls, not every disconnect across a multi-GiB range.
+        // Only durable progress earns a new budget; tiny responses cannot keep it alive.
+        if (transferred > 0 && confirmedAfter - retryCheckpoint >= RETRY_PROGRESS_BYTES &&
+            RESET_STORM_CODES.has((err as NodeJS.ErrnoException)?.code ?? '')) {
+          retryCheckpoint = confirmedAfter;
+          attempt = 0;
+        }
         if (!isRetryableError(err) || attempt === this.maxRetries) {
           throw err;
         }
@@ -1483,6 +1516,7 @@ export class TaskRunner {
       Range: `bytes=${startOffset}-${requestedEnd}`
     };
 
+    this.log?.requestStarted();
     const { req, res, finalUrl, statusCode } = await openHttpStream(downloadUrl, reqHeaders, {
       signal,
       maxRedirects: this.maxRedirects,
@@ -1490,6 +1524,7 @@ export class TaskRunner {
       resolvedIp: candidate.ip,
       resolvedFamily: candidate.family
     });
+    this.log?.responseReceived(statusCode);
 
     if (finalUrl && finalUrl !== downloadUrl) {
       const prevCount = this.endpointPool.getEndpointCount();
@@ -1960,7 +1995,7 @@ export class TaskRunner {
         this.recordResetStormError(err);
         if (err instanceof DownloadHttpError && (err.statusCode === 429 || err.statusCode === 503)) {
           this.endpointPool.reportThrottle(candidate.id, err.retryAfterMs);
-          this.controller.onSignal({ type: 'throttle', retryAfterMs: err.retryAfterMs });
+          this.applyBackoff(err);
         } else {
           this.endpointPool.reportFailure(candidate.id);
         }
@@ -2001,6 +2036,7 @@ export class TaskRunner {
       }
     }
 
+    this.log?.requestStarted();
     const { req, res, finalUrl, statusCode } = await openHttpStream(downloadUrl, reqHeaders, {
       signal,
       maxRedirects: this.maxRedirects,
@@ -2008,6 +2044,7 @@ export class TaskRunner {
       resolvedIp: candidate.ip,
       resolvedFamily: candidate.family
     });
+    this.log?.responseReceived(statusCode);
 
     if (finalUrl && finalUrl !== downloadUrl) {
       const prevCount = this.endpointPool.getEndpointCount();
@@ -2473,8 +2510,8 @@ export class TaskRunner {
     return {
       version: 1,
       id: this.snapshot.id,
-      url: this.snapshot.url,
-      finalUrl: this.snapshot.finalUrl,
+      url: scrubUrlSecrets(this.snapshot.url),
+      finalUrl: this.snapshot.finalUrl ? scrubUrlSecrets(this.snapshot.finalUrl) : undefined,
       filename: this.snapshot.filename,
       totalBytes: this.snapshot.totalBytes,
       supportsRange: this.snapshot.supportsRange,
@@ -2511,6 +2548,7 @@ export class TaskRunner {
 
   private startSpeedSampler(): void {
     this.stopSpeedSampler();
+    this.log?.beginTransfer();
     this.lastSpeedSampleBytes = this.snapshot.downloadedBytes;
     this.lastSpeedSampleTime = performance.now();
     this.speedTimer = setInterval(() => {
@@ -2543,18 +2581,31 @@ export class TaskRunner {
             hasPendingWork,
             speedLimited: limitBps > 0
           });
+          if (targetThreads !== prevTargetThreads) {
+            this.log?.record('concurrency', { reason: 'ramp_up', previousTarget: prevTargetThreads, targetThreads });
+          }
           if (targetThreads > this.activeWorkerCount && hasPendingWork) {
             const pendingSegments = this.snapshot.segments.filter((s) => s.state === 'pending').length;
+            const stealableSlots = this.snapshot.segments.reduce((acc, s) => {
+              if (s.state !== 'active') return acc;
+              const remaining = s.end - (s.start + s.downloaded) + 1;
+              return acc + (remaining >= this.minSplitRemaining * 2 ? 1 : 0);
+            }, 0);
             if (pendingSegments > 0 || targetThreads > prevTargetThreads) {
-              const stealableSlots = this.snapshot.segments.reduce((acc, s) => {
-                if (s.state !== 'active') return acc;
-                const remaining = s.end - (s.start + s.downloaded) + 1;
-                return acc + (remaining >= this.minSplitRemaining * 2 ? 1 : 0);
-              }, 0);
               const maxNew =
                 pendingSegments > 0
                   ? pendingSegments + Math.max(0, targetThreads - prevTargetThreads)
                   : Math.min(stealableSlots, Math.max(1, targetThreads - prevTargetThreads));
+              if (maxNew > 0) {
+                this.ensureWorkers(this.activeDownloadSignal, maxNew);
+              }
+            } else if (
+              stealableSlots > 0 &&
+              now - this.downloadStartedAtMs >= 1500 &&
+              now - this.lastStealScaleAtMs >= 1500
+            ) {
+              this.lastStealScaleAtMs = now;
+              const maxNew = Math.min(stealableSlots, targetThreads - this.activeWorkerCount, 4);
               if (maxNew > 0) {
                 this.ensureWorkers(this.activeDownloadSignal, maxNew);
               }
@@ -2571,6 +2622,7 @@ export class TaskRunner {
     if (this.speedTimer !== null) {
       clearInterval(this.speedTimer);
       this.speedTimer = null;
+      this.log?.sample(this.rateLimiter?.getLimit() ?? 0, true);
     }
   }
 
@@ -2707,7 +2759,11 @@ export class TaskRunner {
   }
 
   private emitSnapshot(force: boolean, error?: unknown): void {
-    if (force) this.log?.record(this.snapshot.status, { limitBps: this.rateLimiter?.getLimit() ?? 0, error });
+    if (force) this.log?.record(this.snapshot.status, {
+      limitBps: this.rateLimiter?.getLimit() ?? 0,
+      targetThreads: this.snapshot.status === 'downloading' ? this.controller.getTargetThreads() : undefined,
+      error
+    });
     if (!this.onSnapshot) return;
     const now = Date.now();
     if (!force && now - this.lastProgressEmitMs < PROGRESS_EMIT_INTERVAL_MS) {

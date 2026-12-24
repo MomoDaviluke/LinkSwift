@@ -98,6 +98,11 @@ async function defaultResolveDns(hostname: string): Promise<ResolvedAddress[]> {
     }
   }
 
+  // Prefer IPv4 exclusively when available to avoid broken or throttled dual-stack IPv6 routes.
+  if (resolved.length > 0) {
+    return resolved;
+  }
+
   if (v6Result.status === 'fulfilled') {
     for (const address of v6Result.value) {
       if (address && !seen.has(address)) {
@@ -431,6 +436,8 @@ export class EndpointPool {
       if (a.successes !== b.successes) {
         return b.successes - a.successes;
       }
+    } else if (a.family !== b.family && (a.family === 4 || b.family === 4)) {
+      return a.family === 4 ? -1 : 1;
     }
 
     return a.lastAcquiredSeq - b.lastAcquiredSeq;

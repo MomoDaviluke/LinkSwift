@@ -172,7 +172,8 @@ export class UtilityDownloadEngineProxy implements IDownloadEngine {
       defaultThreads: options.defaultThreads,
       maxConcurrentTasks: options.maxConcurrentTasks,
       speedLimitBps: options.speedLimitBps,
-      adaptiveConcurrency: options.adaptiveConcurrency
+      adaptiveConcurrency: options.adaptiveConcurrency,
+      archiveByPan: options.archiveByPan
     };
 
     this.spawnWorker();
@@ -308,12 +309,18 @@ export class UtilityDownloadEngineProxy implements IDownloadEngine {
     }
   }
 
-  async pauseAll(): Promise<void> {
+  async pauseAll(): Promise<number> {
     if (this.fallbackManager) {
-      await this.fallbackManager.pauseAll();
-      return;
+      return this.fallbackManager.pauseAll();
     }
-    await this.callRpc('pauseAll', []);
+    return (await this.callRpc('pauseAll', [])) as number;
+  }
+
+  async resumeAll(): Promise<number> {
+    if (this.fallbackManager) {
+      return this.fallbackManager.resumeAll();
+    }
+    return (await this.callRpc('resumeAll', [])) as number;
   }
 
   shutdown(): Promise<void> {
@@ -395,6 +402,9 @@ export class UtilityDownloadEngineProxy implements IDownloadEngine {
     }
     if (typeof patch.adaptiveConcurrency === 'boolean') {
       this.currentConfig.adaptiveConcurrency = patch.adaptiveConcurrency;
+    }
+    if (typeof patch.archiveByPan === 'boolean') {
+      this.currentConfig.archiveByPan = patch.archiveByPan;
     }
   }
 
@@ -644,6 +654,8 @@ export class UtilityDownloadEngineProxy implements IDownloadEngine {
         return manager.clearCompleted();
       case 'pauseAll':
         return manager.pauseAll();
+      case 'resumeAll':
+        return manager.resumeAll();
       case 'shutdown':
         return manager.shutdown();
     }

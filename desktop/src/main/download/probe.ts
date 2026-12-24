@@ -8,6 +8,8 @@ import {
 import { Agent as HttpsAgent, request as httpsRequest, type AgentOptions as HttpsAgentOptions } from 'node:https';
 import net from 'node:net';
 
+import { PANS } from '../../shared/pans';
+
 export interface ProbeResult {
   finalUrl: string;
   totalBytes: number; // -1 表示未知长度；0 表示 0 字节空文件
@@ -296,17 +298,53 @@ export function filterHeadersForOrigin(
   return buildRedirectHeaders(headers, from, to);
 }
 
+function canShareCookieAcrossRedirect(fromUrl: URL, toUrl: URL): boolean {
+  if (fromUrl.origin === toUrl.origin) {
+    return true;
+  }
+  if (fromUrl.protocol === 'https:' && toUrl.protocol !== 'https:') {
+    return false;
+  }
+  const fromHost = stripIpBrackets(fromUrl.hostname).toLowerCase();
+  const toHost = stripIpBrackets(toUrl.hostname).toLowerCase();
+  if (!fromHost || !toHost) {
+    return false;
+  }
+  if (fromHost === 'localhost' || toHost === 'localhost') {
+    return false;
+  }
+  if (net.isIP(fromHost) !== 0 || net.isIP(toHost) !== 0) {
+    return false;
+  }
+
+  for (const pan of PANS) {
+    for (const rawDomain of pan.cookieDomains) {
+      const domain = rawDomain.toLowerCase();
+      const fromMatches = fromHost === domain || fromHost.endsWith(`.${domain}`);
+      const toMatches = toHost === domain || toHost.endsWith(`.${domain}`);
+      if (fromMatches && toMatches) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
 function buildRedirectHeaders(
   currentHeaders: Record<string, string>,
   fromUrl: URL,
   toUrl: URL
 ): Record<string, string> {
   const sameOrigin = fromUrl.origin === toUrl.origin;
+  const shareCookie = canShareCookieAcrossRedirect(fromUrl, toUrl);
   const next: Record<string, string> = {};
   for (const [k, v] of Object.entries(currentHeaders)) {
     const lower = k.toLowerCase();
     if (lower === 'host') continue;
-    if (!sameOrigin && (lower === 'authorization' || lower === 'cookie')) {
+    if (!sameOrigin && lower === 'authorization') {
+      continue;
+    }
+    if (!shareCookie && lower === 'cookie') {
       continue;
     }
     next[k] = v;

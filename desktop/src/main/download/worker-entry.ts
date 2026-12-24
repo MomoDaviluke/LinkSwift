@@ -27,6 +27,7 @@ const ALLOWED_RPC_METHODS = new Set<WorkerRpcMethod>([
   'list',
   'clearCompleted',
   'pauseAll',
+  'resumeAll',
   'shutdown'
 ]);
 
@@ -94,6 +95,8 @@ async function dispatchRpc(
       return manager.clearCompleted();
     case 'pauseAll':
       return manager.pauseAll();
+    case 'resumeAll':
+      return manager.resumeAll();
     case 'shutdown':
       return manager.shutdown();
   }

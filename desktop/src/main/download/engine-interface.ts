@@ -14,6 +14,7 @@ export interface DownloadManagerSettingsPatch {
   maxConcurrentTasks?: number;
   speedLimitBps?: number;
   adaptiveConcurrency?: boolean;
+  archiveByPan?: boolean;
 }
 
 export interface IDownloadEngine {
@@ -32,7 +33,8 @@ export interface IDownloadEngine {
   clearCompleted(): Promise<number>;
   updateSettings(settings: DownloadManagerSettingsPatch): void;
   logLink?(trace: LinkTrace, outcome: LinkOutcome): void;
-  pauseAll(): Promise<void>;
+  pauseAll(): Promise<number>;
+  resumeAll(): Promise<number>;
   shutdown(): Promise<void>;
 }
 
@@ -44,6 +46,7 @@ export interface DownloadEngineInitConfig {
   maxConcurrentTasks: number;
   speedLimitBps: number;
   adaptiveConcurrency: boolean;
+  archiveByPan?: boolean;
 }
 
 export type WorkerRpcMethod =
@@ -57,6 +60,7 @@ export type WorkerRpcMethod =
   | 'list'
   | 'clearCompleted'
   | 'pauseAll'
+  | 'resumeAll'
   | 'shutdown';
 
 export type MainToWorkerMessage =

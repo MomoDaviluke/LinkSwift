@@ -802,11 +802,185 @@ describe('local download diagnostics', () => {
     expect(rows).toEqual(expect.arrayContaining([
       expect.objectContaining({ id: task.id, source: 'script', pan: 'baidu' }),
       expect.objectContaining({ event: 'retry', http: 503, phase: 'probe' }),
-      expect.objectContaining({ event: 'sample', streams: 2, range: true }),
-      expect.objectContaining({ event: 'completed', peakStreams: 2, bytes: data.length }),
+      // The Baidu acceleration profile raises this task's adaptive ceiling from the manager
+      // default (2) to 32. Concurrency then ramps adaptively, so only the profile value is fixed.
+      expect.objectContaining({ event: 'sample', threads: 32, range: true }),
+      expect.objectContaining({ event: 'completed', threads: 32, bytes: data.length }),
       expect.objectContaining({ event: 'completed', peakStreams: 1, range: false }),
       expect.objectContaining({ event: 'expired', http: 403 })
     ]));
     expect(rows.find(r => r.event === 'sample').streamBps.every((n: number) => n > 0)).toBe(true);
+  });
+});
+
+describe('DownloadManager v1.1 archiveByPan, pauseAll count & resumeAll', () => {
+  it('routes default-dir downloads into per-pan subfolder when archiveByPan is enabled while preserving explicit saveDir', async () => {
+    const data = makeDeterministicBuffer(64 * 1024, 0xb1);
+    const { baseUrl } = await startServer((req, res) => serveRangeData(data, req, res, 0));
+    const dir = makeTempDir();
+    const customDir = join(dir, 'custom-dir');
+
+    const manager = new DownloadManager({
+      stateFilePath: join(dir, 'tasks.json'),
+      defaultDownloadDir: dir,
+      defaultThreads: 2,
+      maxConcurrentTasks: 3,
+      speedLimitBps: 0,
+      archiveByPan: false
+    });
+    activeManagers.push(manager);
+
+    // 1. archiveByPan=false -> saves directly in defaultDownloadDir
+    const tPlain = await manager.enqueue({
+      url: `${baseUrl}/plain`,
+      filename: 'plain.bin',
+      panId: 'baidu'
+    });
+    expect(tPlain.saveDir).toBe(dir);
+
+    // 2. archiveByPan=true via updateSettings -> saves into per-pan subfolder or 直链下载
+    manager.updateSettings({ archiveByPan: true });
+    const tBaidu = await manager.enqueue({
+      url: `${baseUrl}/baidu`,
+      filename: 'baidu.bin',
+      panId: 'baidu'
+    });
+    expect(tBaidu.saveDir).toBe(join(dir, '百度网盘'));
+    expect(tBaidu.targetPath).toBe(join(dir, '百度网盘', 'baidu.bin'));
+
+    const tDirect = await manager.enqueue({
+      url: `${baseUrl}/direct`,
+      filename: 'direct.bin'
+    });
+    expect(tDirect.saveDir).toBe(join(dir, '直链下载'));
+    expect(tDirect.targetPath).toBe(join(dir, '直链下载', 'direct.bin'));
+
+    // 3. Explicit saveDir override is preserved verbatim
+    const tCustom = await manager.enqueue({
+      url: `${baseUrl}/custom`,
+      filename: 'custom.bin',
+      panId: 'quark',
+      saveDir: customDir
+    });
+    expect(tCustom.saveDir).toBe(customDir);
+    expect(tCustom.targetPath).toBe(join(customDir, 'custom.bin'));
+
+    await waitFor(() => manager.list().every((t) => t.status === 'completed'));
+    expect(existsSync(tBaidu.targetPath)).toBe(true);
+    expect(existsSync(tDirect.targetPath)).toBe(true);
+    expect(existsSync(tCustom.targetPath)).toBe(true);
+  });
+
+  it('returns paused/resumed counts from pauseAll() and resumeAll() and completes resumed tasks', async () => {
+    const data = makeDeterministicBuffer(512 * 1024, 0xb2);
+    let slow = true;
+    const { baseUrl } = await startServer((req, res) => serveRangeData(data, req, res, slow ? 25 : 0));
+    const dir = makeTempDir();
+
+    const manager = new DownloadManager({
+      stateFilePath: join(dir, 'tasks.json'),
+      defaultDownloadDir: dir,
+      defaultThreads: 2,
+      maxConcurrentTasks: 1,
+      speedLimitBps: 0,
+      minChunkBytes: 128 * 1024
+    });
+    activeManagers.push(manager);
+
+    const t1 = await manager.enqueue({ url: `${baseUrl}/1`, filename: 'one.bin' });
+    const t2 = await manager.enqueue({ url: `${baseUrl}/2`, filename: 'two.bin' });
+
+    await waitFor(() => {
+      const s1 = manager.list().find((t) => t.id === t1.id)?.status;
+      return s1 === 'probing' || s1 === 'downloading';
+    });
+
+    const pausedCount = await manager.pauseAll();
+    expect(pausedCount).toBe(2);
+    expect(manager.list().every((t) => t.status === 'paused')).toBe(true);
+
+    // Overlapping pauseAll calls remain safe and return accurate counts
+    const [overlap1, overlap2] = await Promise.all([manager.pauseAll(), manager.pauseAll()]);
+    expect(overlap1 + overlap2).toBe(0);
+
+    // Calling pauseAll again pauses 0 tasks
+    expect(await manager.pauseAll()).toBe(0);
+
+    slow = false;
+    const resumedCount = await manager.resumeAll();
+    expect(resumedCount).toBe(2);
+
+    await waitFor(() => manager.list().every((t) => t.status === 'completed'));
+    expect(await manager.resumeAll()).toBe(0);
+    expect(fileSha256(manager.list().find((t) => t.id === t1.id)!.targetPath)).toBe(sha256(data));
+    expect(fileSha256(manager.list().find((t) => t.id === t2.id)!.targetPath)).toBe(sha256(data));
+  });
+
+  it('scrubs sensitive headers and URL tokens before writing downloads.json and .meta.json while keeping live tasks intact', async () => {
+    const data = makeDeterministicBuffer(512 * 1024, 0xc3);
+    const { baseUrl } = await startServer((req, res) => serveRangeData(data, req, res, 30));
+    const dir = makeTempDir();
+    const stateFile = join(dir, 'downloads.json');
+
+    const manager = new DownloadManager({
+      stateFilePath: stateFile,
+      defaultDownloadDir: dir,
+      defaultThreads: 2,
+      maxConcurrentTasks: 1,
+      speedLimitBps: 0,
+      minChunkBytes: 128 * 1024
+    });
+    activeManagers.push(manager);
+
+    const secretUrl = `${baseUrl}/secret.bin?access_token=TOP_SECRET_TOKEN&keep=1`;
+    const secretMirror = `${baseUrl}/mirror.bin?access_token=MIRROR_SECRET_TOKEN`;
+    const task = await manager.enqueue({
+      url: secretUrl,
+      mirrorUrls: [secretMirror],
+      filename: 'secret.bin',
+      headers: {
+        Authorization: 'Basic dXNlcjpzZWNyZXQ=',
+        'Proxy-Authorization': 'Bearer PROXY_SECRET',
+        Cookie: 'session=COOKIE_SECRET',
+        'Set-Cookie': 'sid=SET_COOKIE_SECRET',
+        'User-Agent': 'LinkSwift/2.0'
+      }
+    });
+
+    // Live in-memory task keeps full credentials for active downloads
+    const live = manager.list().find((t) => t.id === task.id)!;
+    expect(live.url).toBe(secretUrl);
+    expect(live.headers.Authorization).toBe('Basic dXNlcjpzZWNyZXQ=');
+    expect(live.headers.Cookie).toBe('session=COOKIE_SECRET');
+
+    await waitFor(() => {
+      const t = manager.list().find((x) => x.id === task.id);
+      return Boolean(t && t.downloadedBytes > 0);
+    });
+    await manager.pause(task.id);
+    await manager.shutdown();
+
+    const diskJson = readFileSync(stateFile, 'utf8');
+    expect(diskJson).not.toContain('TOP_SECRET_TOKEN');
+    expect(diskJson).not.toContain('MIRROR_SECRET_TOKEN');
+    expect(diskJson).not.toContain('dXNlcjpzZWNyZXQ=');
+    expect(diskJson).not.toContain('PROXY_SECRET');
+    expect(diskJson).not.toContain('COOKIE_SECRET');
+    expect(diskJson).not.toContain('SET_COOKIE_SECRET');
+    const persistedTasks = JSON.parse(diskJson) as DownloadTaskSnapshot[];
+    const persisted = persistedTasks.find((t) => t.id === task.id)!;
+    expect(persisted.url).toBe(`${baseUrl}/secret.bin?keep=1`);
+    expect(persisted.mirrorUrls).toEqual([`${baseUrl}/mirror.bin`]);
+    expect(persisted.headers).toEqual({ 'User-Agent': 'LinkSwift/2.0' });
+
+    const metaPath = join(dir, `secret.bin.lswift-${task.id}.meta.json`);
+    expect(existsSync(metaPath)).toBe(true);
+    const metaJson = readFileSync(metaPath, 'utf8');
+    expect(metaJson).not.toContain('TOP_SECRET_TOKEN');
+    const meta = JSON.parse(metaJson) as { url: string; finalUrl?: string };
+    expect(meta.url).toBe(`${baseUrl}/secret.bin?keep=1`);
+    if (meta.finalUrl) {
+      expect(meta.finalUrl).toBe(`${baseUrl}/secret.bin?keep=1`);
+    }
   });
 });

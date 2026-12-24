@@ -149,8 +149,12 @@ describe('EndpointPool', () => {
     pool.release(first.id);
     pool.release(secondCandidate.id);
 
-    const v6 = first.family === 6 ? first : secondCandidate;
-    const v4 = first.family === 4 ? first : secondCandidate;
+    // Unexplored IPv4 must be preferred ahead of unexplored IPv6
+    expect(first.family).toBe(4);
+    expect(secondCandidate.family).toBe(6);
+
+    const v6 = secondCandidate;
+    const v4 = first;
     expect(v6.ip).toBe('2001:db8::1');
     expect(v4.ip).toBe('192.0.2.50');
 
