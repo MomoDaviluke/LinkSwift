@@ -19,6 +19,7 @@ export interface AdaptiveSampleContext {
   activeWorkers: number;
   hasPendingWork: boolean;
   speedLimited: boolean;
+  hasRecentProgress?: boolean;
 }
 
 type ControllerState = 'ramp_up' | 'steady';
@@ -30,6 +31,7 @@ const INITIAL_RAMP_THRESHOLD = 16;
 const SIGNAL_DEBOUNCE_MS = 1_000;
 const MIN_COOLDOWN_MS = 1_000;
 const MAX_COOLDOWN_MS = 60_000;
+const MIN_PROBE_THROUGHPUT_BPS = 32 * 1024;
 
 function normalizeMaxThreads(maxThreads: number): number {
   if (!Number.isFinite(maxThreads)) {
@@ -132,7 +134,12 @@ export class AdaptiveConcurrencyController {
       return this.targetThreads;
     }
 
-    if (context.speedLimited || !context.hasPendingWork || context.activeWorkers <= 0) {
+    if (
+      context.speedLimited ||
+      !context.hasPendingWork ||
+      context.activeWorkers <= 0 ||
+      context.hasRecentProgress === false
+    ) {
       this.lastSampleAt = currentNow;
       return this.targetThreads;
     }
@@ -152,7 +159,10 @@ export class AdaptiveConcurrencyController {
       this.baselineBps = throughput;
       if (this.pendingCooldownProbe) {
         this.pendingCooldownProbe = false;
-        if (this.targetThreads < this.maxThreads) {
+        if (
+          throughput >= MIN_PROBE_THROUGHPUT_BPS &&
+          this.targetThreads < this.maxThreads
+        ) {
           this.targetThreads = Math.min(this.maxThreads, this.targetThreads + this.stepUp);
         }
       } else if (

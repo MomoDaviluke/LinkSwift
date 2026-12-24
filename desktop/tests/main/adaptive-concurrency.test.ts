@@ -404,4 +404,129 @@ describe('AdaptiveConcurrencyController', () => {
       }),
     ).toBe(20);
   });
+
+  it('does not ramp up after reset_storm cooldown when hasRecentProgress is false even with positive EMA throughput', () => {
+    let now = 0;
+    const controller = new AdaptiveConcurrencyController({
+      enabled: true,
+      maxThreads: 32,
+      initialThreads: 12,
+      cooldownMs: 15_000,
+      now: () => now,
+    });
+
+    // Establish initial target: 12 -> 16
+    expect(
+      controller.onSample(500_000, {
+        activeWorkers: 12,
+        hasPendingWork: true,
+        speedLimited: false,
+        hasRecentProgress: true,
+      }),
+    ).toBe(16);
+
+    // reset_storm drops 16 -> 9 and sets 15s cooldown
+    now = 2_000;
+    expect(controller.onSignal({ type: 'reset_storm' })).toBe(9);
+    expect(controller.getThrottleCount()).toBe(1);
+
+    // After cooldown expires, stalled download with stale positive throughput must NOT ramp up
+    now = 18_000;
+    expect(
+      controller.onSample(1_049, {
+        activeWorkers: 9,
+        hasPendingWork: true,
+        speedLimited: false,
+        hasRecentProgress: false,
+      }),
+    ).toBe(9);
+
+    // Even a larger stale EMA tail must not ramp up or consume pendingCooldownProbe while stalled
+    now = 20_000;
+    expect(
+      controller.onSample(500_000, {
+        activeWorkers: 9,
+        hasPendingWork: true,
+        speedLimited: false,
+        hasRecentProgress: false,
+      }),
+    ).toBe(9);
+
+    // Once real progress resumes with healthy throughput, pendingCooldownProbe ramps 9 -> 13
+    now = 22_000;
+    expect(
+      controller.onSample(200_000, {
+        activeWorkers: 9,
+        hasPendingWork: true,
+        speedLimited: false,
+        hasRecentProgress: true,
+      }),
+    ).toBe(13);
+
+    // Subsequent >= 8% gain continues ramping 13 -> 17
+    now = 24_000;
+    expect(
+      controller.onSample(250_000, {
+        activeWorkers: 13,
+        hasPendingWork: true,
+        speedLimited: false,
+        hasRecentProgress: true,
+      }),
+    ).toBe(17);
+  });
+
+  it('does not blindly jump targetThreads after reset_storm cooldown on negligible throughput', () => {
+    let now = 0;
+    const controller = new AdaptiveConcurrencyController({
+      enabled: true,
+      maxThreads: 32,
+      initialThreads: 12,
+      cooldownMs: 15_000,
+      now: () => now,
+    });
+
+    expect(
+      controller.onSample(500_000, {
+        activeWorkers: 12,
+        hasPendingWork: true,
+        speedLimited: false,
+      }),
+    ).toBe(16);
+
+    now = 2_000;
+    expect(controller.onSignal({ type: 'reset_storm' })).toBe(9);
+
+    // Negligible throughput (< 32 KiB/s) records baseline without jumping +stepUp
+    now = 18_000;
+    expect(
+      controller.onSample(1_049, {
+        activeWorkers: 9,
+        hasPendingWork: true,
+        speedLimited: false,
+        hasRecentProgress: true,
+      }),
+    ).toBe(9);
+
+    // Flat negligible throughput stays at 9
+    now = 20_000;
+    expect(
+      controller.onSample(1_049, {
+        activeWorkers: 9,
+        hasPendingWork: true,
+        speedLimited: false,
+        hasRecentProgress: true,
+      }),
+    ).toBe(9);
+
+    // When throughput later jumps meaningfully above baseline, normal gain rule ramps 9 -> 13
+    now = 22_000;
+    expect(
+      controller.onSample(100_000, {
+        activeWorkers: 9,
+        hasPendingWork: true,
+        speedLimited: false,
+        hasRecentProgress: true,
+      }),
+    ).toBe(13);
+  });
 });

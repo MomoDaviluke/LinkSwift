@@ -1855,4 +1855,275 @@ describe('TaskRunner', () => {
     expect(snap.throttleCount).toBeGreaterThanOrEqual(1);
     expect(fileSha256(snap.targetPath)).toBe(expectedHash);
   });
+
+  it('flushes buffered slow-stream bytes to disk after ~2s even when well below 1 MiB', async () => {
+    const data = makeDeterministicBuffer(1024 * 1024, 0x110);
+    const chunkSize = 32 * 1024;
+    const { baseUrl } = await startServer((req, res) => {
+      const range = req.headers.range ?? '';
+      if (range === 'bytes=0-0') {
+        serveRangeData(data, req, res);
+        return;
+      }
+      const match = /^bytes=(\d+)-(\d+)$/.exec(range);
+      const start = match ? Number(match[1]) : 0;
+      const end = match ? Number(match[2]) : data.length - 1;
+      res.writeHead(206, {
+        'Content-Range': `bytes ${start}-${end}/${data.length}`,
+        'Content-Length': String(end - start + 1),
+        'Accept-Ranges': 'bytes'
+      });
+      // Send a single 32 KiB chunk (far below WRITE_COALESCE_BYTES = 1 MiB) and keep stream open
+      res.write(data.subarray(start, Math.min(end + 1, start + chunkSize)));
+    });
+
+    const dir = makeTempDir();
+    const taskId = 'slow-stream-age-flush';
+    const partPath = join(dir, `slow-age.bin.lswift-${taskId}.part`);
+    const metaPath = join(dir, `slow-age.bin.lswift-${taskId}.meta.json`);
+    const runner = new TaskRunner(
+      makeTaskSnapshot({
+        id: taskId,
+        url: `${baseUrl}/slow-age.bin`,
+        filename: 'slow-age.bin',
+        saveDir: dir,
+        threads: 1
+      }),
+      {
+        minChunkBytes: data.length,
+        requestTimeoutMs: 10_000,
+        metaFlushIntervalMs: 50
+      }
+    );
+
+    const runPromise = runner.start();
+    const deadline = Date.now() + 4500;
+    let persisted = false;
+    while (Date.now() < deadline) {
+      if (existsSync(partPath) && existsSync(metaPath)) {
+        const onDisk = readFileSync(partPath);
+        if (onDisk.length >= chunkSize && onDisk.subarray(0, chunkSize).equals(data.subarray(0, chunkSize))) {
+          const meta = JSON.parse(readFileSync(metaPath, 'utf8')) as {
+            segments: Array<{ downloaded: number }>;
+          };
+          if ((meta.segments[0]?.downloaded ?? 0) >= chunkSize) {
+            persisted = true;
+            break;
+          }
+        }
+      }
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    }
+
+    expect(persisted).toBe(true);
+
+    const canceledSnap = await runner.cancel(true);
+    await runPromise;
+    expect(canceledSnap.status).toBe('canceled');
+  });
+
+  it('flushes buffered single-stream slow bytes to disk after ~2s even when well below 1 MiB', async () => {
+    const data = makeDeterministicBuffer(512 * 1024, 0x113);
+    const chunkSize = 32 * 1024;
+    const { baseUrl } = await startServer((_req, res) => {
+      // Respond 200 OK without Accept-Ranges so TaskRunner uses streamSingleOnce()
+      res.writeHead(200, {
+        'Content-Type': 'application/octet-stream',
+        'Content-Length': String(data.length),
+        'Accept-Ranges': 'none'
+      });
+      res.write(data.subarray(0, chunkSize));
+    });
+
+    const dir = makeTempDir();
+    const taskId = 'single-stream-age-flush';
+    const partPath = join(dir, `single-slow-age.bin.lswift-${taskId}.part`);
+    const runner = new TaskRunner(
+      makeTaskSnapshot({
+        id: taskId,
+        url: `${baseUrl}/single-slow-age.bin`,
+        filename: 'single-slow-age.bin',
+        saveDir: dir,
+        threads: 4
+      }),
+      {
+        requestTimeoutMs: 10_000
+      }
+    );
+
+    const runPromise = runner.start();
+    const deadline = Date.now() + 4500;
+    let persisted = false;
+    while (Date.now() < deadline) {
+      if (existsSync(partPath)) {
+        const onDisk = readFileSync(partPath);
+        if (onDisk.length >= chunkSize && onDisk.subarray(0, chunkSize).equals(data.subarray(0, chunkSize))) {
+          persisted = true;
+          break;
+        }
+      }
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    }
+
+    expect(persisted).toBe(true);
+
+    const canceledSnap = await runner.cancel(true);
+    await runPromise;
+    expect(canceledSnap.status).toBe('canceled');
+  });
+
+  it('stops speed sampling immediately on cancel() and never emits a backwards downloadedBytes regression', async () => {
+    const data = makeDeterministicBuffer(2 * 1024 * 1024, 0x111);
+    const { baseUrl } = await startServer((req, res) => {
+      serveRangeData(data, req, res, {
+        chunkSize: 64 * 1024,
+        chunkDelayMs: 60
+      });
+    });
+
+    const dir = makeTempDir();
+    const logDir = makeTempDir();
+    const log = new DownloadLog(logDir);
+    const observedDownloaded: number[] = [];
+    let cancelPromise: Promise<DownloadTaskSnapshot> | null = null;
+    let runner!: TaskRunner;
+
+    runner = new TaskRunner(
+      makeTaskSnapshot({
+        id: 'cancel-no-regress',
+        url: `${baseUrl}/cancel.bin`,
+        filename: 'cancel.bin',
+        saveDir: dir,
+        threads: 4
+      }),
+      {
+        log,
+        minChunkBytes: 256 * 1024,
+        requestTimeoutMs: 10_000,
+        onSnapshot: (snap) => {
+          observedDownloaded.push(snap.downloadedBytes);
+          // Trigger cancel while each segment holds buffered data (< 1 MiB) in pendingBuffers
+          if (!cancelPromise && snap.status === 'downloading' && snap.downloadedBytes >= 256 * 1024) {
+            cancelPromise = runner.cancel(true);
+          }
+        }
+      }
+    );
+
+    const finalSnap = await runner.start();
+    expect(cancelPromise).not.toBeNull();
+    const canceledSnap = await cancelPromise!;
+
+    expect(finalSnap.status).toBe('canceled');
+    expect(canceledSnap.status).toBe('canceled');
+    expect(observedDownloaded.length).toBeGreaterThan(1);
+    for (let i = 1; i < observedDownloaded.length; i++) {
+      expect(observedDownloaded[i]).toBeGreaterThanOrEqual(observedDownloaded[i - 1]);
+    }
+    expect(canceledSnap.downloadedBytes).toBeGreaterThanOrEqual(
+      observedDownloaded[observedDownloaded.length - 1]
+    );
+
+    const events = await readEvents(log, logDir);
+    const canceledIndex = events.findIndex((row) => row.event === 'canceled');
+    expect(canceledIndex).toBeGreaterThan(0);
+    const postCancelSamples = events.slice(canceledIndex + 1).filter((row) => row.event === 'sample');
+    expect(postCancelSamples).toHaveLength(0);
+
+    const progressEvents = events.filter(
+      (row) => row.event === 'sample' || row.event === 'canceled'
+    );
+    for (let i = 1; i < progressEvents.length; i++) {
+      expect(Number(progressEvents[i].bytes)).toBeGreaterThanOrEqual(
+        Number(progressEvents[i - 1].bytes)
+      );
+    }
+  });
+
+  it('decays speedBps to 0 and skips blind ramp_up when stalled after reset_storm', async () => {
+    const data = makeDeterministicBuffer(1024 * 1024, 0x112);
+    let requestSeq = 0;
+
+    const { baseUrl } = await startServer((req, res) => {
+      const range = req.headers.range ?? '';
+      if (range === 'bytes=0-0') {
+        serveRangeData(data, req, res);
+        return;
+      }
+      requestSeq++;
+      const match = /^bytes=(\d+)-(\d+)$/.exec(range);
+      const start = match ? Number(match[1]) : 0;
+      const end = match ? Number(match[2]) : data.length - 1;
+      if (requestSeq === 1) {
+        // Send a small 16 KiB chunk to establish speedBps + lastProgressAtMs, then stall
+        res.writeHead(206, {
+          'Content-Range': `bytes ${start}-${end}/${data.length}`,
+          'Content-Length': String(end - start + 1),
+          'Accept-Ranges': 'bytes'
+        });
+        res.write(data.subarray(start, Math.min(end + 1, start + 16 * 1024)));
+        return;
+      }
+      if (requestSeq <= 4) {
+        // Trigger reset_storm (3 RSTs within 5s)
+        req.socket.resetAndDestroy();
+        return;
+      }
+      // Subsequent retries stall completely with 0 bytes
+      res.writeHead(206, {
+        'Content-Range': `bytes ${start}-${end}/${data.length}`,
+        'Content-Length': String(end - start + 1),
+        'Accept-Ranges': 'bytes'
+      });
+    });
+
+    const dir = makeTempDir();
+    const logDir = makeTempDir();
+    const log = new DownloadLog(logDir);
+    const runner = new TaskRunner(
+      makeTaskSnapshot({
+        id: 'stall-after-reset-storm',
+        url: `${baseUrl}/stall-storm.bin`,
+        filename: 'stall-storm.bin',
+        saveDir: dir,
+        threads: 6
+      }),
+      {
+        log,
+        minChunkBytes: 128 * 1024,
+        baseRetryDelayMs: 20,
+        requestTimeoutMs: 10_000,
+        adaptiveConcurrency: true,
+        adaptiveOptions: {
+          cooldownMs: 1000,
+          sampleIntervalMs: 500
+        }
+      }
+    );
+
+    const runPromise = runner.start();
+    // Wait past both cooldownMs (1000ms) and SPEED_STALL_DECAY_MS (2000ms)
+    await new Promise((resolve) => setTimeout(resolve, 2800));
+
+    const midSnap = runner.getSnapshot();
+    expect(midSnap.speedBps).toBe(0);
+    expect(midSnap.etaSeconds).toBeNull();
+    expect(midSnap.throttleCount).toBeGreaterThanOrEqual(1);
+    expect(midSnap.activeTargetThreads).toBe(3);
+
+    const canceledSnap = await runner.cancel(true);
+    await runPromise;
+    expect(canceledSnap.status).toBe('canceled');
+
+    const events = await readEvents(log, logDir);
+    expect(events).toContainEqual(
+      expect.objectContaining({
+        event: 'concurrency',
+        reason: 'reset_storm'
+      })
+    );
+    expect(
+      events.some((row) => row.event === 'concurrency' && row.reason === 'ramp_up')
+    ).toBe(false);
+  });
 });

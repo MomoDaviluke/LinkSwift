@@ -9,6 +9,7 @@ import { Agent as HttpsAgent, request as httpsRequest, type AgentOptions as Http
 import net from 'node:net';
 
 import { PANS } from '../../shared/pans';
+import { SENSITIVE_HEADER_KEYS } from '../clipboard-watcher';
 
 export interface ProbeResult {
   finalUrl: string;
@@ -302,7 +303,7 @@ function canShareCookieAcrossRedirect(fromUrl: URL, toUrl: URL): boolean {
   if (fromUrl.origin === toUrl.origin) {
     return true;
   }
-  if (fromUrl.protocol === 'https:' && toUrl.protocol !== 'https:') {
+  if (fromUrl.protocol !== 'https:' || toUrl.protocol !== 'https:') {
     return false;
   }
   const fromHost = stripIpBrackets(fromUrl.hostname).toLowerCase();
@@ -341,10 +342,9 @@ function buildRedirectHeaders(
   for (const [k, v] of Object.entries(currentHeaders)) {
     const lower = k.toLowerCase();
     if (lower === 'host') continue;
-    if (!sameOrigin && lower === 'authorization') {
-      continue;
-    }
-    if (!shareCookie && lower === 'cookie') {
+    if (lower === 'cookie') {
+      if (!shareCookie) continue;
+    } else if (!sameOrigin && SENSITIVE_HEADER_KEYS.has(lower)) {
       continue;
     }
     next[k] = v;

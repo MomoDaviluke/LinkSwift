@@ -376,6 +376,14 @@ describe('openHttpStream resolvedIp & redirect behavior', () => {
     expect(downgraded.Cookie).toBeUndefined();
     expect(downgraded.Authorization).toBeUndefined();
 
+    const httpToHttps = filterHeadersForOrigin(
+      baseHeaders,
+      'http://dl-pc-zb.quark.cn/file',
+      'https://pds-dl.quark.cn/real-file'
+    );
+    expect(httpToHttps.Cookie).toBeUndefined();
+    expect(httpToHttps.Authorization).toBeUndefined();
+
     const crossSite = filterHeadersForOrigin(
       baseHeaders,
       'https://dl-pc-zb.quark.cn/file',
@@ -383,5 +391,39 @@ describe('openHttpStream resolvedIp & redirect behavior', () => {
     );
     expect(crossSite.Cookie).toBeUndefined();
     expect(crossSite.Authorization).toBeUndefined();
+  });
+
+  it('MEDIUM #8: strips all SENSITIVE_HEADER_KEYS on cross-origin redirects', () => {
+    const sensitiveHeaders = {
+      Authorization: 'Bearer secret',
+      'Proxy-Authorization': 'Basic proxy-secret',
+      Cookie: 'sid=abc',
+      'Set-Cookie': 'sid=xyz',
+      'X-Captcha-Token': 'cap-tok',
+      'X-Device-Id': 'dev-id',
+      Accesstoken: 'tcloud-tok',
+      LoginUuid: 'pan123-uuid',
+      'Mcloud-Sign': 'mcloud-sig',
+      Signature: 'sig-123',
+      'User-Agent': 'LinkSwift/2.0',
+      Referer: 'https://www.example.com/'
+    };
+
+    const crossOrigin = filterHeadersForOrigin(
+      sensitiveHeaders,
+      'https://api.example.com/start',
+      'https://cdn.other.org/file'
+    );
+    expect(crossOrigin).toEqual({
+      'User-Agent': 'LinkSwift/2.0',
+      Referer: 'https://www.example.com/'
+    });
+
+    const sameOrigin = filterHeadersForOrigin(
+      sensitiveHeaders,
+      'https://api.example.com/start',
+      'https://api.example.com/next'
+    );
+    expect(sameOrigin).toEqual(sensitiveHeaders);
   });
 });

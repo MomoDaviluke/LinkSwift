@@ -61,7 +61,13 @@ export const SENSITIVE_HEADER_KEYS = new Set([
   'authorization',
   'proxy-authorization',
   'cookie',
-  'set-cookie'
+  'set-cookie',
+  'x-captcha-token',
+  'x-device-id',
+  'accesstoken',
+  'loginuuid',
+  'mcloud-sign',
+  'signature'
 ]);
 
 export function redactSensitiveHeaders(

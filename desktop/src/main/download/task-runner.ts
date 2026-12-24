@@ -78,6 +78,8 @@ const DEFAULT_BASE_RETRY_DELAY_MS = 300;
 const DEFAULT_META_FLUSH_INTERVAL_MS = 2500;
 const PROGRESS_EMIT_INTERVAL_MS = 40;
 const SPEED_SAMPLE_INTERVAL_MS = 250;
+const SPEED_STALL_DECAY_MS = 2000;
+const SPEED_NOISE_FLOOR_BPS = 128;
 const EMA_ALPHA = 0.3;
 const RETRYABLE_RENAME_CODES = new Set(['EPERM', 'EBUSY', 'EACCES']);
 const NON_RETRYABLE_FS_CODES = new Set(['ENOSPC', 'EROFS', 'EISDIR', 'ENAMETOOLONG', 'EDQUOT']);
@@ -86,6 +88,7 @@ const PREALLOC_DEGRADE_CODES = new Set(['EOPNOTSUPP', 'EINVAL', 'EPERM']);
 const PREALLOC_MIN_BYTES = 4 * 1024 * 1024;
 const MAX_RENAME_RETRIES = 8;
 const WRITE_COALESCE_BYTES = 1024 * 1024; // 1 MiB batched vectored writes
+const WRITE_COALESCE_MAX_AGE_MS = 2000; // Flush slow streams at least every ~2s
 const MAX_WRITEV_BUFFERS = 128; // Safely below POSIX IOV_MAX (1024)
 const MAX_TASK_BUFFER_BYTES = 128 * 1024 * 1024; // Hard cap across all segments
 const MIN_SEGMENT_BUFFER_BYTES = 2 * 1024 * 1024;
@@ -170,6 +173,7 @@ interface ActiveStreamMonitor {
   getRemaining: () => number;
   canRecycle: () => boolean;
   isPaused: () => boolean;
+  maybeFlushAged?: () => void;
   triggerIdleTimeout: () => void;
   triggerSlowRecycle: (reason: string) => void;
 }
@@ -424,6 +428,7 @@ export class TaskRunner {
   private speedTimer: ReturnType<typeof setInterval> | null = null;
   private lastSpeedSampleBytes = 0;
   private lastSpeedSampleTime = 0;
+  private lastProgressAtMs = 0;
   private downloadStartedAtMs = 0;
   private lastStealScaleAtMs = 0;
 
@@ -655,6 +660,7 @@ export class TaskRunner {
 
     this.intent = 'cancel';
     this.deletePartOnCancel = deletePart;
+    this.stopSpeedSampler();
     this.runAbortController?.abort();
 
     if (this.runPromise) {
@@ -1615,6 +1621,7 @@ export class TaskRunner {
       let pendingBuffers: Buffer[] = [];
       let pendingStartOffset = startOffset;
       let pendingBytes = 0;
+      let pendingFirstChunkAt = 0;
       let inFlightBytes = 0;
       let pausedForBackpressure = false;
       let pausedForRateLimit = false;
@@ -1663,6 +1670,7 @@ export class TaskRunner {
         pendingBuffers = [];
         pendingStartOffset += batchBytes;
         pendingBytes = 0;
+        pendingFirstChunkAt = 0;
         inFlightBytes += batchBytes;
 
         const prevWrite = segWriteChain;
@@ -1713,6 +1721,20 @@ export class TaskRunner {
           this.enableSlowStreamRecycle &&
           (this.segmentRecycles.get(seg.index) ?? 0) < MAX_SLOW_RECYCLES_PER_SEGMENT,
         isPaused: () => pausedForBackpressure || pausedForRateLimit || res.isPaused(),
+        maybeFlushAged: () => {
+          if (
+            settled ||
+            this.intent === 'cancel' ||
+            writeFailed ||
+            pendingBytes <= 0 ||
+            pendingFirstChunkAt <= 0
+          ) {
+            return;
+          }
+          if (performance.now() - pendingFirstChunkAt >= WRITE_COALESCE_MAX_AGE_MS) {
+            flushPending();
+          }
+        },
         triggerIdleTimeout: () => {
           if (settled || streamReachedEnd || signal.aborted || streamError || writeFailed) return;
           streamError = new Error(
@@ -1759,13 +1781,16 @@ export class TaskRunner {
         } else if (this.intent === 'cancel') {
           pendingBuffers = [];
           pendingBytes = 0;
+          pendingFirstChunkAt = 0;
         }
 
         void Promise.allSettled([segWriteChain, rateLimitChain]).then(() => {
           signal.removeEventListener('abort', onAbort);
           const confirmed = this.persistedDownloaded.get(seg.index) ?? 0;
           seg.downloaded = confirmed;
-          this.recalcDownloadedBytes();
+          if (this.intent !== 'cancel') {
+            this.recalcDownloadedBytes();
+          }
 
           // Disk write errors are NEVER masked by streamReachedEnd
           if (diskWriteError) {
@@ -1861,6 +1886,9 @@ export class TaskRunner {
         this.snapshot.downloadedBytes += slice.length;
         this.emitSnapshot(false);
 
+        if (pendingBytes === 0) {
+          pendingFirstChunkAt = performance.now();
+        }
         pendingBuffers.push(slice);
         pendingBytes += slice.length;
 
@@ -1890,7 +1918,11 @@ export class TaskRunner {
           return;
         }
 
-        if (pendingBytes >= coalesceBytes || pendingBuffers.length >= MAX_WRITEV_BUFFERS) {
+        if (
+          pendingBytes >= coalesceBytes ||
+          pendingBuffers.length >= MAX_WRITEV_BUFFERS ||
+          (pendingFirstChunkAt > 0 && performance.now() - pendingFirstChunkAt >= WRITE_COALESCE_MAX_AGE_MS)
+        ) {
           flushPending();
         }
 
@@ -2114,6 +2146,7 @@ export class TaskRunner {
       let pendingBuffers: Buffer[] = [];
       let pendingStartOffset = 0;
       let pendingBytes = 0;
+      let pendingFirstChunkAt = 0;
       let inFlightBytes = 0;
       let pausedForBackpressure = false;
       let pausedForRateLimit = false;
@@ -2155,6 +2188,7 @@ export class TaskRunner {
         pendingBuffers = [];
         pendingStartOffset += batchBytes;
         pendingBytes = 0;
+        pendingFirstChunkAt = 0;
         inFlightBytes += batchBytes;
 
         const prevWrite = writeChain;
@@ -2203,6 +2237,20 @@ export class TaskRunner {
             : 0,
         canRecycle: () => false,
         isPaused: () => pausedForBackpressure || pausedForRateLimit || res.isPaused(),
+        maybeFlushAged: () => {
+          if (
+            settled ||
+            this.intent === 'cancel' ||
+            writeFailed ||
+            pendingBytes <= 0 ||
+            pendingFirstChunkAt <= 0
+          ) {
+            return;
+          }
+          if (performance.now() - pendingFirstChunkAt >= WRITE_COALESCE_MAX_AGE_MS) {
+            flushPending();
+          }
+        },
         triggerIdleTimeout: () => {
           if (settled || signal.aborted || streamError || writeFailed) return;
           streamError = new Error(
@@ -2240,11 +2288,14 @@ export class TaskRunner {
         } else if (this.intent === 'cancel') {
           pendingBuffers = [];
           pendingBytes = 0;
+          pendingFirstChunkAt = 0;
         }
 
         void Promise.allSettled([writeChain, rateLimitChain]).then(() => {
           signal.removeEventListener('abort', onAbort);
-          this.snapshot.downloadedBytes = confirmedBytes;
+          if (this.intent !== 'cancel') {
+            this.snapshot.downloadedBytes = confirmedBytes;
+          }
           if (diskWriteError) {
             reject(diskWriteError);
             return;
@@ -2291,10 +2342,17 @@ export class TaskRunner {
         writeOffset += rawChunk.length;
         this.snapshot.downloadedBytes = writeOffset;
         this.emitSnapshot(false);
+        if (pendingBytes === 0) {
+          pendingFirstChunkAt = performance.now();
+        }
         pendingBuffers.push(rawChunk);
         pendingBytes += rawChunk.length;
 
-        if (pendingBytes >= coalesceBytes || pendingBuffers.length >= MAX_WRITEV_BUFFERS) {
+        if (
+          pendingBytes >= coalesceBytes ||
+          pendingBuffers.length >= MAX_WRITEV_BUFFERS ||
+          (pendingFirstChunkAt > 0 && performance.now() - pendingFirstChunkAt >= WRITE_COALESCE_MAX_AGE_MS)
+        ) {
           flushPending();
         }
 
@@ -2498,7 +2556,7 @@ export class TaskRunner {
   }
 
   private recalcDownloadedBytes(): void {
-    if (this.snapshot.segments.length === 0) return;
+    if (this.intent === 'cancel' || this.snapshot.segments.length === 0) return;
     let total = 0;
     for (const seg of this.snapshot.segments) {
       total += seg.downloaded;
@@ -2551,6 +2609,7 @@ export class TaskRunner {
     this.log?.beginTransfer();
     this.lastSpeedSampleBytes = this.snapshot.downloadedBytes;
     this.lastSpeedSampleTime = performance.now();
+    this.lastProgressAtMs = 0;
     this.speedTimer = setInterval(() => {
       const now = performance.now();
       const deltaSec = (now - this.lastSpeedSampleTime) / 1000;
@@ -2558,12 +2617,23 @@ export class TaskRunner {
       this.lastSpeedSampleBytes = this.snapshot.downloadedBytes;
       this.lastSpeedSampleTime = now;
 
+      if (deltaBytes > 0) {
+        this.lastProgressAtMs = now;
+      }
+
       if (deltaSec > 0) {
         const instantBps = deltaBytes / deltaSec;
-        this.snapshot.speedBps =
+        const nextSpeedBps =
           this.snapshot.speedBps === 0
             ? instantBps
             : EMA_ALPHA * instantBps + (1 - EMA_ALPHA) * this.snapshot.speedBps;
+        const stalledLongEnough =
+          this.lastProgressAtMs > 0 && now - this.lastProgressAtMs >= SPEED_STALL_DECAY_MS;
+        if (deltaBytes === 0 && (stalledLongEnough || nextSpeedBps < SPEED_NOISE_FLOOR_BPS)) {
+          this.snapshot.speedBps = 0;
+        } else {
+          this.snapshot.speedBps = nextSpeedBps;
+        }
         if (this.snapshot.totalBytes > 0 && this.snapshot.speedBps > 0) {
           const remaining = Math.max(0, this.snapshot.totalBytes - this.snapshot.downloadedBytes);
           this.snapshot.etaSeconds = remaining / this.snapshot.speedBps;
@@ -2575,11 +2645,14 @@ export class TaskRunner {
         this.log?.sample(limitBps);
         if (this.activeDownloadSignal && this.snapshot.supportsRange && this.snapshot.totalBytes > 0) {
           const hasPendingWork = this.hasPendingOrStealableWork();
+          const hasRecentProgress =
+            this.lastProgressAtMs > 0 && now - this.lastProgressAtMs < SPEED_STALL_DECAY_MS;
           const prevTargetThreads = this.controller.getTargetThreads();
           const targetThreads = this.controller.onSample(this.snapshot.speedBps, {
             activeWorkers: this.activeWorkerCount,
             hasPendingWork,
-            speedLimited: limitBps > 0
+            speedLimited: limitBps > 0,
+            hasRecentProgress
           });
           if (targetThreads !== prevTargetThreads) {
             this.log?.record('concurrency', { reason: 'ramp_up', previousTarget: prevTargetThreads, targetThreads });
@@ -2684,6 +2757,7 @@ export class TaskRunner {
 
     // Pass 1: idle timeouts + per-stream EWMA speed updates
     for (const m of monitors) {
+      m.maybeFlushAged?.();
       if (m.isPaused()) {
         // Do not advance idle clock or decay EWMA while intentionally paused for disk backpressure or rate limiting.
         m.lastActivityAt = now;
