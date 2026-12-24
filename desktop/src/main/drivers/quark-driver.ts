@@ -42,6 +42,9 @@ const QUARK_SORT_URL = 'https://drive-pc.quark.cn/1/clouddrive/file/sort';
 const QUARK_SEARCH_URL = 'https://drive-pc.quark.cn/1/clouddrive/file/search';
 const QUARK_DOWNLOAD_URL =
   'https://drive-pc.quark.cn/1/clouddrive/file/download?pr=ucpro&fr=pc&sys=win32&ve=6.9.7.761';
+const QUARK_SOCIAL_TOKEN_URL =
+  'https://drive-social-api.quark.cn/1/clouddrive/chat/conv/file/acquire_dl_token?pr=ucpro&fr=pc&sys=win32&ve=6.9.7.761&fr=win&la=zh-CN&ch=pckk%40product_guanwan';
+const SOCIAL_TOKEN_BUFFER_MS = 60_000;
 const ALLOWED_QUARK_DL_HOST_SUFFIXES = [
   '.quark.cn',
   '.uc.cn',
@@ -71,6 +74,8 @@ export class QuarkDriver implements PanDriver {
   private readonly clearAuthCookies?: () => Promise<void>;
   private readonly fetchImpl: QuarkFetch;
   private readonly timeoutMs: number;
+  private socialTokenCache: { token: string; expiredTimestamp: number } | null = null;
+  private socialTokenGeneration = 0;
 
   constructor(options: QuarkDriverOptions) {
     this.getCookieHeader = options.getCookieHeader;
@@ -85,17 +90,86 @@ export class QuarkDriver implements PanDriver {
         : DEFAULT_TIMEOUT_MS;
   }
 
+  private clearSocialTokenCache(): void {
+    this.socialTokenCache = null;
+    this.socialTokenGeneration += 1;
+  }
+
   private async requireCookieHeader(): Promise<string> {
     const authed = await this.hasAuthCookies();
     if (!authed) {
+      this.clearSocialTokenCache();
       throw new DriverError('AUTH_REQUIRED', '夸克网盘未登录，请先登录', { retryable: false });
     }
     const rawCookie = await this.getCookieHeader(QUARK_API_BASE);
     const cookieHeader = typeof rawCookie === 'string' ? rawCookie.trim() : '';
     if (!cookieHeader || CONTROL_CHARS_RE.test(cookieHeader)) {
+      this.clearSocialTokenCache();
       throw new DriverError('AUTH_REQUIRED', '夸克网盘未登录，请先登录', { retryable: false });
     }
     return cookieHeader;
+  }
+
+  private async acquireSocialToken(cookieHeader: string): Promise<string> {
+    if (
+      this.socialTokenCache &&
+      this.socialTokenCache.expiredTimestamp > Date.now() + SOCIAL_TOKEN_BUFFER_MS
+    ) {
+      return this.socialTokenCache.token;
+    }
+
+    this.socialTokenCache = null;
+    const generation = this.socialTokenGeneration;
+    const time = Math.floor(Date.now() / 1000);
+    let record: Record<string, unknown>;
+    try {
+      record = await this.fetchJsonWithTimeout(QUARK_SOCIAL_TOKEN_URL, {
+        method: 'POST',
+        headers: {
+          'User-Agent': QUARK_PC_UA,
+          Referer: QUARK_REFERER,
+          Cookie: cookieHeader,
+          'Content-Type': 'application/json',
+          Accept: 'application/json'
+        },
+        body: JSON.stringify({
+          conversation_id: `300000${time}`,
+          conversation_type: 3,
+          msg_id: `${time}000`
+        })
+      });
+    } catch (err) {
+      this.clearSocialTokenCache();
+      if (err instanceof DriverError && err.code === 'AUTH_REQUIRED') {
+        throw err;
+      }
+      return '';
+    }
+
+    const data =
+      record.data && typeof record.data === 'object' && !Array.isArray(record.data)
+        ? (record.data as Record<string, unknown>)
+        : {};
+    const token = typeof data.token === 'string' ? data.token.trim() : '';
+    if (!token || CONTROL_CHARS_RE.test(token)) {
+      this.socialTokenCache = null;
+      return '';
+    }
+
+    const rawExpired = data.expired_timestamp;
+    if (
+      generation === this.socialTokenGeneration &&
+      typeof rawExpired === 'number' &&
+      Number.isFinite(rawExpired) &&
+      rawExpired > 0
+    ) {
+      const expiredTimestamp = rawExpired < 1e12 ? rawExpired * 1000 : rawExpired;
+      if (expiredTimestamp > Date.now() + SOCIAL_TOKEN_BUFFER_MS) {
+        this.socialTokenCache = { token, expiredTimestamp };
+      }
+    }
+
+    return token;
   }
 
   async getAuthStatus(): Promise<DriverAuthStatus> {
@@ -258,17 +332,24 @@ export class QuarkDriver implements PanDriver {
     }
 
     const cookieHeader = await this.requireCookieHeader();
-    const record = await this.fetchJsonWithTimeout(QUARK_DOWNLOAD_URL, {
-      method: 'POST',
-      headers: {
-        'User-Agent': QUARK_PC_UA,
-        Referer: QUARK_REFERER,
-        Cookie: cookieHeader,
-        'Content-Type': 'application/json',
-        Accept: 'application/json'
-      },
-      body: JSON.stringify({ fids: [entry.id] })
-    });
+    const token = await this.acquireSocialToken(cookieHeader);
+    let record: Record<string, unknown>;
+    try {
+      record = await this.fetchJsonWithTimeout(QUARK_DOWNLOAD_URL, {
+        method: 'POST',
+        headers: {
+          'User-Agent': QUARK_PC_UA,
+          Referer: QUARK_REFERER,
+          Cookie: cookieHeader,
+          'Content-Type': 'application/json',
+          Accept: 'application/json'
+        },
+        body: JSON.stringify({ fids: [entry.id], speedup_session: '', token })
+      });
+    } catch (err) {
+      this.clearSocialTokenCache();
+      throw err;
+    }
 
     const dataList = Array.isArray(record.data) ? record.data : [];
     const objectItems = dataList.filter(
@@ -328,6 +409,7 @@ export class QuarkDriver implements PanDriver {
   }
 
   async logout(): Promise<boolean> {
+    this.clearSocialTokenCache();
     await this.clearAuthCookies?.();
     return true;
   }
@@ -361,6 +443,7 @@ export class QuarkDriver implements PanDriver {
         throw new DriverError('INVALID_RESPONSE', '夸克网盘返回数据异常', { retryable: true });
       }
       if (response.status === 401 || response.status === 403) {
+        this.clearSocialTokenCache();
         throw new DriverError('AUTH_REQUIRED', '夸克网盘登录已过期，请重新登录', {
           retryable: false
         });
@@ -390,6 +473,7 @@ export class QuarkDriver implements PanDriver {
       const code = typeof record.code === 'number' ? record.code : undefined;
 
       if (status === 401 || code === 31001 || code === 41001) {
+        this.clearSocialTokenCache();
         throw new DriverError('AUTH_REQUIRED', '夸克网盘登录已过期，请重新登录', {
           retryable: false
         });
