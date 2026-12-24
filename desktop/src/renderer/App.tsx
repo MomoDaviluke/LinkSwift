@@ -1,4 +1,5 @@
 import { lazy, Suspense, useCallback, useMemo, useState } from 'react';
+import { formatSpeed } from '../shared/format';
 import { getPanMeta } from '../shared/pans';
 import type {
   AppConfig,
@@ -169,6 +170,23 @@ export function App() {
     setViewMode('hub');
   }, [setViewMode]);
 
+  const handleToggleFocusMode = useCallback(() => {
+    const current = store.config;
+    if (!current) return;
+    const next = !current.focusModeEnabled;
+    void updateConfig({ focusModeEnabled: next }, true).then((saved) => {
+      if (!saved) return;
+      showToast({
+        level: 'info',
+        text: next
+          ? `已开启专注/游戏模式（限速 ${formatSpeed(saved.focusModeSpeedLimitBps)}）`
+          : saved.speedLimitBps > 0
+            ? `已关闭专注模式，恢复常规限速 ${formatSpeed(saved.speedLimitBps)}`
+            : '已关闭专注模式，恢复不限速下载'
+      });
+    });
+  }, [store.config, updateConfig, showToast]);
+
   const handleHibernateIdle = useCallback(() => {
     void store.hibernateIdlePans();
   }, [store.hibernateIdlePans]);
@@ -313,6 +331,9 @@ export function App() {
           activePanHasNativeDriver={store.activePanHasNativeDriver}
           activePanDisplayMode={store.activePanDisplayMode}
           activeWebDavMount={activeWebDavMount}
+          focusModeEnabled={store.config?.focusModeEnabled ?? false}
+          focusModeSpeedLimitBps={store.config?.focusModeSpeedLimitBps ?? 2 * 1024 * 1024}
+          onToggleFocusMode={handleToggleFocusMode}
           onSetPanDisplayMode={handleSetPanDisplayMode}
           onEditWebDavMount={handleEditActiveWebDavMount}
           onPanAction={handlePanAction}
@@ -471,6 +492,8 @@ export function App() {
                 onOpenPath={store.openPath}
                 onHibernateIdle={handleHibernateIdle}
                 onTestExternal={store.testExternal}
+                onExportBackup={store.exportBackup}
+                onImportBackup={store.importBackup}
               />
             </Suspense>
           )}

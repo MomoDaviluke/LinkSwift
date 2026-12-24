@@ -34,6 +34,7 @@ import { UtilityDownloadEngineProxy } from './download/utility-engine-proxy';
 import { AliyunDriver, type AliyunCredentials } from './drivers/aliyun-driver';
 import { AuthWindowManager, REQUIRED_AUTH_COOKIE_NAMES } from './drivers/auth-window';
 import { BaiduDriver } from './drivers/baidu-driver';
+import { createDriverLinkRefreshProviders } from './drivers/driver-link-refresh';
 import { GuangyaDriver, type GuangyaCredentials } from './drivers/guangya-driver';
 import { LanzouDriver } from './drivers/lanzou-driver';
 import { McloudDriver } from './drivers/mcloud-driver';
@@ -61,7 +62,7 @@ import {
   createPanSessionCookieBridge
 } from './pan/view-manager';
 import { isAllowedShellNavigation } from './security-guards';
-import { ConfigStore } from './store/config-store';
+import { ConfigStore, resolveEffectiveSpeedLimitBps } from './store/config-store';
 import { DriverAuthStore } from './store/driver-auth-store';
 import { GMStore } from './store/gm-store';
 import { ResourceLedgerStore } from './store/resource-ledger';
@@ -255,7 +256,10 @@ function handleTaskTransitions(payload: DownloadTelemetryPayload): void {
 
 function refreshTrayMenu(): void {
   if (!tray || tray.isDestroyed()) return;
-  const clipboardWatchEnabled = configStore?.get().clipboardWatch ?? true;
+  const currentCfg = configStore?.get();
+  const clipboardWatchEnabled = currentCfg?.clipboardWatch ?? true;
+  const focusModeEnabled = currentCfg?.focusModeEnabled ?? false;
+  const focusLimitLabel = formatSpeed(currentCfg?.focusModeSpeedLimitBps ?? 2 * 1024 * 1024);
 
   const contextMenu = Menu.buildFromTemplate([
     {
@@ -309,6 +313,37 @@ function refreshTrayMenu(): void {
           level: 'info',
           text: count > 0 ? `已释放 ${count} 个闲置网盘视图内存` : '当前没有可释放的闲置网盘视图'
         });
+      }
+    },
+    {
+      label: `专注/游戏模式（限速 ${focusLimitLabel}）`,
+      type: 'checkbox',
+      checked: focusModeEnabled,
+      click: () => {
+        const next = !(configStore?.get().focusModeEnabled ?? false);
+        void configStore
+          ?.update({ focusModeEnabled: next })
+          .then((updated) => {
+            downloadManager?.updateSettings({
+              speedLimitBps: resolveEffectiveSpeedLimitBps(updated)
+            });
+            refreshTrayMenu();
+            if (ipcHandle) {
+              ipcHandle.notifyConfigChanged(updated);
+            } else if (mainWindow && !mainWindow.isDestroyed() && !mainWindow.webContents.isDestroyed()) {
+              mainWindow.webContents.send('app:config-changed', updated);
+            }
+            sendToast({
+              id: randomUUID(),
+              level: 'info',
+              text: next
+                ? `已开启专注/游戏模式，下载限速 ${formatSpeed(updated.focusModeSpeedLimitBps)}`
+                : updated.speedLimitBps > 0
+                  ? `已关闭专注模式，恢复常规限速 ${formatSpeed(updated.speedLimitBps)}`
+                  : '已关闭专注模式，恢复不限速下载'
+            });
+          })
+          .catch(() => undefined);
       }
     },
     {
@@ -717,7 +752,7 @@ function ensureCoreServices(): void {
     defaultDownloadDir: initialConfig.downloadDir,
     defaultThreads: initialConfig.defaultThreads,
     maxConcurrentTasks: initialConfig.maxConcurrentTasks,
-    speedLimitBps: initialConfig.speedLimitBps,
+    speedLimitBps: resolveEffectiveSpeedLimitBps(initialConfig),
     adaptiveConcurrency: initialConfig.adaptiveConcurrency,
     archiveByPan: initialConfig.archiveByPan,
     onTelemetry: (payload: DownloadTelemetryPayload) => {
@@ -843,7 +878,7 @@ function ensureCoreServices(): void {
   });
   refreshCoordinator = new LinkRefreshCoordinator({
     engine: downloadManager,
-    providers: [baiduProvider],
+    providers: [baiduProvider, ...createDriverLinkRefreshProviders(driverRegistry)],
     onEvent: (event: LinkRefreshEvent) => {
       ipcHandle?.notifyLinkRefresh(event);
       if (event.outcome === 'exhausted') {

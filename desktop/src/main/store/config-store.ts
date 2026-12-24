@@ -20,6 +20,24 @@ const MAX_CUSTOM_SITES = 12;
 const MAX_CUSTOM_SITE_URL_LENGTH = 2048;
 const MAX_CUSTOM_SITE_NAME_LENGTH = 40;
 const MAX_CUSTOM_SITE_ID_LENGTH = 64;
+export const DEFAULT_FOCUS_SPEED_LIMIT_BPS = 2 * 1024 * 1024;
+export const MIN_FOCUS_SPEED_LIMIT_BPS = 64 * 1024;
+export const MAX_FOCUS_SPEED_LIMIT_BPS = 1024 * 1024 * 1024;
+
+export function resolveEffectiveSpeedLimitBps(
+  config: Pick<AppConfig, 'speedLimitBps' | 'focusModeEnabled' | 'focusModeSpeedLimitBps'>
+): number {
+  if (config.focusModeEnabled) {
+    return clamp(
+      Math.floor(config.focusModeSpeedLimitBps),
+      MIN_FOCUS_SPEED_LIMIT_BPS,
+      MAX_FOCUS_SPEED_LIMIT_BPS
+    );
+  }
+  return Number.isFinite(config.speedLimitBps) && config.speedLimitBps >= 0
+    ? Math.floor(config.speedLimitBps)
+    : 0;
+}
 const CONTROL_CHARS_RE = /[\x00-\x1f\x7f]/g;
 const HAS_CONTROL_CHARS_RE = /[\x00-\x1f\x7f]/;
 const HEX_COLOR_RE = /^#[0-9a-fA-F]{3}(?:[0-9a-fA-F]{3})?$/;
@@ -226,6 +244,18 @@ function normalizeConfig(raw: unknown, base: AppConfig): AppConfig {
         : 0
       : base.speedLimitBps;
 
+  const focusModeEnabled =
+    typeof raw.focusModeEnabled === 'boolean' ? raw.focusModeEnabled : base.focusModeEnabled;
+
+  const focusModeSpeedLimitBps =
+    typeof raw.focusModeSpeedLimitBps === 'number' && Number.isFinite(raw.focusModeSpeedLimitBps)
+      ? clamp(
+          Math.floor(raw.focusModeSpeedLimitBps),
+          MIN_FOCUS_SPEED_LIMIT_BPS,
+          MAX_FOCUS_SPEED_LIMIT_BPS
+        )
+      : base.focusModeSpeedLimitBps;
+
   const theme = isThemeMode(raw.theme) ? raw.theme : base.theme;
   const minimizeToTray =
     typeof raw.minimizeToTray === 'boolean' ? raw.minimizeToTray : base.minimizeToTray;
@@ -262,6 +292,8 @@ function normalizeConfig(raw: unknown, base: AppConfig): AppConfig {
     defaultThreads,
     maxConcurrentTasks,
     speedLimitBps,
+    focusModeEnabled,
+    focusModeSpeedLimitBps,
     theme,
     downloadDensity: raw.downloadDensity === 'standard' || raw.downloadDensity === 'compact'
       ? raw.downloadDensity : base.downloadDensity,
@@ -292,6 +324,8 @@ export function createDefaultConfig(defaultDownloadDir: string): AppConfig {
     defaultThreads: 16,
     maxConcurrentTasks: 3,
     speedLimitBps: 0,
+    focusModeEnabled: false,
+    focusModeSpeedLimitBps: DEFAULT_FOCUS_SPEED_LIMIT_BPS,
     theme: 'light',
     downloadDensity: 'standard',
     minimizeToTray: false,

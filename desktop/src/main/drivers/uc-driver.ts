@@ -318,6 +318,7 @@ export class UcDriver implements PanDriver {
       filename,
       ...(sizeBytes !== undefined ? { sizeBytes } : {}),
       headers,
+      sourceRef: { panId: 'uc', fileId: entry.id, scope: 'drive' },
       panId: 'uc'
     };
   }

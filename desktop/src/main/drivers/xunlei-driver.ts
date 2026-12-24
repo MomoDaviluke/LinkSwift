@@ -342,6 +342,7 @@ export class XunleiDriver implements PanDriver {
       ...(sizeBytes !== undefined ? { sizeBytes } : {}),
       headers: {},
       ...(mirrorUrls.length > 0 ? { mirrorUrls } : {}),
+      sourceRef: { panId: 'xunlei', fileId: entry.id, scope: 'drive' },
       panId: 'xunlei'
     };
   }

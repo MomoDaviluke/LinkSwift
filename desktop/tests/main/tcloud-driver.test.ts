@@ -340,6 +340,7 @@ describe('TcloudDriver', () => {
       filename: 'doc.pdf',
       sizeBytes: 2048,
       headers: {},
+      sourceRef: { panId: 'tcloud', fileId: '987654321', scope: 'drive' },
       panId: 'tcloud'
     });
 

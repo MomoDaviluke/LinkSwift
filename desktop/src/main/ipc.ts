@@ -1,7 +1,7 @@
 import { linkResult, parseTrace, requestMode } from './pan/link-diagnostics';
 import { randomUUID } from 'node:crypto';
-import { mkdir } from 'node:fs/promises';
-import { existsSync } from 'node:fs';
+import { mkdir, open, writeFile } from 'node:fs/promises';
+import { existsSync, statSync } from 'node:fs';
 import { isAbsolute, relative, resolve, sep } from 'node:path';
 import {
   app,
@@ -21,6 +21,8 @@ import type {
   AppConfig,
   AppConfigPatch,
   AppVersionInfo,
+  BackupExportResult,
+  BackupImportResult,
   CommandFormat,
   DownloadStatus,
   DownloadTaskSnapshot,
@@ -60,8 +62,17 @@ import { PanTaskEventRouter, shouldReleasePanTaskOwner } from './pan/pan-task-ev
 import { sanitizeExtractCode } from './pan/share-autofill';
 import type { PanViewManager } from './pan/view-manager';
 import { validateLocalPath, validatePanShareUrl } from './security-guards';
-import type { ConfigStore } from './store/config-store';
+import { resolveEffectiveSpeedLimitBps, type ConfigStore } from './store/config-store';
 import type { GMStore } from './store/gm-store';
+import {
+  MAX_BACKUP_FILE_BYTES,
+  PortableBackupError,
+  buildPortableBackup,
+  mergeImportedConfig,
+  parsePortableBackup,
+  planWebDavImport,
+  toLedgerUpsertInputs
+} from './store/portable-backup';
 import type { ResourceLedgerStore } from './store/resource-ledger';
 import { normalizeWebDavBaseUrl, type WebDavMountStore } from './store/webdav-store';
 
@@ -88,6 +99,7 @@ export interface RegisterIpcDeps {
 export interface IpcBridgeHandle {
   broadcastTelemetry(payload: DownloadTelemetryPayload): void;
   notifyLinkRefresh(event: LinkRefreshEvent): void;
+  notifyConfigChanged(config: AppConfig): void;
   dispose(): void;
 }
 
@@ -659,7 +671,7 @@ export function registerIpcHandlers(deps: RegisterIpcDeps): IpcBridgeHandle {
       defaultDownloadDir: updated.downloadDir,
       defaultThreads: updated.defaultThreads,
       maxConcurrentTasks: updated.maxConcurrentTasks,
-      speedLimitBps: updated.speedLimitBps,
+      speedLimitBps: resolveEffectiveSpeedLimitBps(updated),
       adaptiveConcurrency: updated.adaptiveConcurrency,
       archiveByPan: updated.archiveByPan
     });
@@ -756,6 +768,171 @@ export function registerIpcHandlers(deps: RegisterIpcDeps): IpcBridgeHandle {
     electronVersion: process.versions.electron,
     nodeVersion: process.versions.node
   }));
+
+  handleMain('app:export-backup', async (): Promise<BackupExportResult> => {
+    const today = new Date().toISOString().slice(0, 10);
+    const saveResult = await dialog.showSaveDialog(mainWindow, {
+      title: '导出 LinkSwift 无密配置与台账备份',
+      defaultPath: `linkswift-backup-${today}.json`,
+      filters: [{ name: 'JSON 备份文件', extensions: ['json'] }]
+    });
+    if (saveResult.canceled || !saveResult.filePath) {
+      return { canceled: true };
+    }
+
+    try {
+      const payload = buildPortableBackup({
+        appVersion: app.getVersion(),
+        config: configStore.get(),
+        webdavMounts: webdavMountStore.listPublic(),
+        ledgerItems: resourceLedgerStore.list()
+      });
+      await writeFile(saveResult.filePath, `${JSON.stringify(payload, null, 2)}\n`, 'utf8');
+      return {
+        canceled: false,
+        filePath: saveResult.filePath,
+        counts: {
+          webdavMounts: payload.webdavMounts.length,
+          ledgerItems: payload.ledger.length
+        }
+      };
+    } catch {
+      return {
+        canceled: false,
+        error: '写入备份文件失败，请检查目标目录写入权限'
+      };
+    }
+  });
+
+  handleMain('app:import-backup', async (): Promise<BackupImportResult> => {
+    const openResult = await dialog.showOpenDialog(mainWindow, {
+      title: '导入 LinkSwift 无密配置与台账备份',
+      properties: ['openFile'],
+      filters: [{ name: 'JSON 备份文件', extensions: ['json'] }]
+    });
+    if (openResult.canceled || openResult.filePaths.length === 0) {
+      return { canceled: true };
+    }
+
+    const filePath = openResult.filePaths[0];
+    try {
+      let rawText = '';
+      const fh = await open(filePath, 'r');
+      try {
+        const fileStat = await fh.stat();
+        if (!fileStat.isFile() || fileStat.size > MAX_BACKUP_FILE_BYTES) {
+          return {
+            canceled: false,
+            error: '备份文件无效或体积超过 4 MiB 上限'
+          };
+        }
+
+        const chunks: Buffer[] = [];
+        let totalRead = 0;
+        const readChunk = Buffer.allocUnsafe(64 * 1024);
+        while (true) {
+          const { bytesRead } = await fh.read(readChunk, 0, readChunk.length, null);
+          if (bytesRead === 0) break;
+          totalRead += bytesRead;
+          if (totalRead > MAX_BACKUP_FILE_BYTES) {
+            return {
+              canceled: false,
+              error: '备份文件体积超过 4 MiB 上限'
+            };
+          }
+          chunks.push(Buffer.from(readChunk.subarray(0, bytesRead)));
+        }
+        rawText = Buffer.concat(chunks, totalRead).toString('utf8');
+      } finally {
+        await fh.close().catch(() => undefined);
+      }
+
+      const backup = parsePortableBackup(rawText);
+
+      const configPatch = mergeImportedConfig(configStore.get(), backup.config, {
+        dirExists: (targetPath) => {
+          const valid = validateLocalPath(targetPath);
+          if (!valid) return false;
+          try {
+            return statSync(valid).isDirectory();
+          } catch {
+            return false;
+          }
+        }
+      });
+      const updatedConfig = await configStore.update(configPatch);
+      nativeTheme.themeSource = updatedConfig.theme;
+      downloadManager.updateSettings({
+        defaultDownloadDir: updatedConfig.downloadDir,
+        defaultThreads: updatedConfig.defaultThreads,
+        maxConcurrentTasks: updatedConfig.maxConcurrentTasks,
+        speedLimitBps: resolveEffectiveSpeedLimitBps(updatedConfig),
+        adaptiveConcurrency: updatedConfig.adaptiveConcurrency,
+        archiveByPan: updatedConfig.archiveByPan
+      });
+      viewManager.setIdleTimeoutMinutes(updatedConfig.viewIdleTimeoutMinutes);
+      clipboardWatcher.setEnabled(updatedConfig.clipboardWatch);
+      onConfigUpdated?.(updatedConfig);
+      if (!mainWindow.isDestroyed() && !mainWindow.webContents.isDestroyed()) {
+        mainWindow.webContents.send('app:config-changed', updatedConfig);
+      }
+
+      const webdavPlan = planWebDavImport(webdavMountStore.listPublic(), backup.webdavMounts);
+      let webdavUpdated = 0;
+      let webdavAdded = 0;
+      let webdavSkipped = webdavPlan.skipped;
+
+      for (const updateInput of webdavPlan.updates) {
+        try {
+          await webdavMountStore.upsert(updateInput);
+          webdavUpdated++;
+        } catch {
+          webdavSkipped++;
+        }
+      }
+      for (const addInput of webdavPlan.additions) {
+        try {
+          await webdavMountStore.upsert(addInput);
+          webdavAdded++;
+        } catch {
+          webdavSkipped++;
+        }
+      }
+      if (webdavUpdated > 0 || webdavAdded > 0) {
+        onWebDavMountsChanged?.();
+      }
+
+      const ledgerInputs = toLedgerUpsertInputs(backup.ledger);
+      let ledgerImported = 0;
+      for (let i = ledgerInputs.length - 1; i >= 0; i--) {
+        try {
+          await resourceLedgerStore.upsert(ledgerInputs[i]);
+          ledgerImported++;
+        } catch {
+          // Skip invalid ledger URLs cleanly
+        }
+      }
+
+      return {
+        canceled: false,
+        imported: {
+          configUpdated: true,
+          webdavAdded,
+          webdavUpdated,
+          webdavSkipped,
+          ledgerImported
+        }
+      };
+    } catch (err) {
+      return {
+        canceled: false,
+        error:
+          err instanceof PortableBackupError
+            ? err.message
+            : '读取或导入备份文件失败，请检查文件权限与格式'
+      };
+    }
+  });
 
   // ==================== Pan Channels (Main Shell Only) ====================
 
@@ -1556,6 +1733,12 @@ export function registerIpcHandlers(deps: RegisterIpcDeps): IpcBridgeHandle {
 
     notifyLinkRefresh(event: LinkRefreshEvent): void {
       panTasks.notify(event);
+    },
+
+    notifyConfigChanged(config: AppConfig): void {
+      if (!mainWindow.isDestroyed() && !mainWindow.webContents.isDestroyed()) {
+        mainWindow.webContents.send('app:config-changed', config);
+      }
     },
 
     dispose(): void {

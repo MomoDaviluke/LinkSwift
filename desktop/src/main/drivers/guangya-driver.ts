@@ -323,6 +323,7 @@ export class GuangyaDriver implements PanDriver {
       headers: {
         'User-Agent': GUANGYA_DOWNLOAD_UA
       },
+      sourceRef: { panId: 'guangya', fileId: entry.id, scope: 'drive' },
       panId: 'guangya'
     };
   }

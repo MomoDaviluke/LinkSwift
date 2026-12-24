@@ -221,6 +221,7 @@ describe('UcDriver', () => {
         Referer: 'https://drive.uc.cn/',
         Cookie: cookie
       },
+      sourceRef: { panId: 'uc', fileId: 'f_uc_1', scope: 'drive' },
       panId: 'uc'
     });
 

@@ -208,6 +208,8 @@ export interface AppConfig {
   defaultThreads: number;
   maxConcurrentTasks: number;
   speedLimitBps: number;
+  focusModeEnabled: boolean;
+  focusModeSpeedLimitBps: number;
   theme: ThemeMode;
   downloadDensity: 'standard' | 'compact';
   minimizeToTray: boolean;
@@ -242,6 +244,8 @@ export interface AppConfigPatch {
   defaultThreads?: number;
   maxConcurrentTasks?: number;
   speedLimitBps?: number;
+  focusModeEnabled?: boolean;
+  focusModeSpeedLimitBps?: number;
   theme?: ThemeMode;
   downloadDensity?: AppConfig['downloadDensity'];
   minimizeToTray?: boolean;
@@ -458,6 +462,28 @@ export interface NativeDownloadBatchResult {
   failed: Array<{ name: string; error: string }>;
 }
 
+export interface BackupExportResult {
+  canceled: boolean;
+  filePath?: string;
+  counts?: {
+    webdavMounts: number;
+    ledgerItems: number;
+  };
+  error?: string;
+}
+
+export interface BackupImportResult {
+  canceled: boolean;
+  imported?: {
+    configUpdated: boolean;
+    webdavAdded: number;
+    webdavUpdated: number;
+    webdavSkipped: number;
+    ledgerImported: number;
+  };
+  error?: string;
+}
+
 export interface DesktopApi {
   app: {
     getConfig(): Promise<AppConfig>;
@@ -470,6 +496,8 @@ export interface DesktopApi {
     copyText(text: string): Promise<boolean>;
     windowControl(action: WindowControlAction): Promise<void>;
     getVersionInfo(): Promise<AppVersionInfo>;
+    exportBackup(): Promise<BackupExportResult>;
+    importBackup(): Promise<BackupImportResult>;
   };
   pan: {
     switch(panId: PanId): Promise<PanViewState>;

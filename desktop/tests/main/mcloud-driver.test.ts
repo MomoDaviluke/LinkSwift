@@ -245,6 +245,7 @@ describe('McloudDriver', () => {
       filename: 'video.mkv',
       sizeBytes: 8192,
       headers: {},
+      sourceRef: { panId: 'mcloud', fileId: 'file_mcloud_01', scope: 'drive' },
       panId: 'mcloud'
     });
 

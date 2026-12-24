@@ -182,6 +182,7 @@ describe('Pan123Driver', () => {
       filename: 'movie.mp4',
       sizeBytes: 98765,
       headers: {},
+      sourceRef: { panId: 'pan123', fileId: '2001', scope: 'drive' },
       panId: 'pan123'
     });
   });

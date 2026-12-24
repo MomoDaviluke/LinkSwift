@@ -249,6 +249,7 @@ describe('QuarkDriver', () => {
         Referer: 'https://pan.quark.cn/',
         Cookie: cookie
       },
+      sourceRef: { panId: 'quark', fileId: 'f_ok', scope: 'drive' },
       panId: 'quark'
     });
 

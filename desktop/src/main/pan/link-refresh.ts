@@ -9,6 +9,9 @@ import type {
 export interface RefreshedLink {
   url: string;
   headers?: Record<string, string>;
+  mirrorUrls?: string[];
+  /** When true, replace task headers cleanly instead of merging previous headers (prevents Cookie leaks across CDNs). */
+  replaceHeaders?: boolean;
 }
 
 /** Small provider seam so more netdisks can be added without changing refresh accounting. */
@@ -63,6 +66,8 @@ interface RefreshFailure {
 
 const ERROR_CODE_PATTERN = /^[A-Z][A-Z0-9_]{1,39}$/;
 const TERMINAL_STATUSES = new Set(['completed', 'canceled', 'error']);
+const CONTROL_CHARS_RE = /[\x00-\x1f\x7f]/;
+const MAX_REFRESHED_MIRRORS = 16;
 
 function positiveInteger(value: number | undefined, fallback: number): number {
   return typeof value === 'number' && Number.isFinite(value) && value >= 1
@@ -107,7 +112,7 @@ export function mergeRefreshedHeaders(
 }
 
 function normalizeRefreshedLink(raw: RefreshedLink | undefined): RefreshedLink {
-  if (!raw || typeof raw.url !== 'string') {
+  if (!raw || typeof raw.url !== 'string' || CONTROL_CHARS_RE.test(raw.url)) {
     throw Object.assign(new Error('Invalid refreshed link'), { code: 'INVALID_LINK', retryable: false });
   }
   let parsed: URL;
@@ -116,10 +121,36 @@ function normalizeRefreshedLink(raw: RefreshedLink | undefined): RefreshedLink {
   } catch {
     throw Object.assign(new Error('Invalid refreshed link'), { code: 'INVALID_LINK', retryable: false });
   }
-  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+  if ((parsed.protocol !== 'http:' && parsed.protocol !== 'https:') || parsed.username || parsed.password) {
     throw Object.assign(new Error('Invalid refreshed link'), { code: 'INVALID_LINK', retryable: false });
   }
-  return { url: raw.url, headers: raw.headers };
+  const mirrorUrls: string[] = [];
+  if (Array.isArray(raw.mirrorUrls)) {
+    for (const candidate of raw.mirrorUrls) {
+      if (mirrorUrls.length >= MAX_REFRESHED_MIRRORS) break;
+      if (typeof candidate !== 'string' || CONTROL_CHARS_RE.test(candidate)) continue;
+      try {
+        const m = new URL(candidate);
+        if (
+          (m.protocol === 'http:' || m.protocol === 'https:') &&
+          !m.username &&
+          !m.password &&
+          candidate !== raw.url &&
+          !mirrorUrls.includes(candidate)
+        ) {
+          mirrorUrls.push(candidate);
+        }
+      } catch {
+        // Drop invalid mirror URLs silently.
+      }
+    }
+  }
+  return {
+    url: raw.url,
+    headers: raw.headers,
+    ...(mirrorUrls.length > 0 ? { mirrorUrls } : {}),
+    ...(raw.replaceHeaders === true ? { replaceHeaders: true } : {})
+  };
 }
 
 /**
@@ -371,7 +402,12 @@ export class LinkRefreshCoordinator {
   ): void {
     state.updating = true;
     state.pendingExpiredTask = null;
-    const headers = mergeRefreshedHeaders(task.headers, link.headers);
+    const headers = link.replaceHeaders
+      ? mergeRefreshedHeaders(undefined, link.headers)
+      : mergeRefreshedHeaders(task.headers, link.headers);
+
+    const hadMirrors = Array.isArray(task.mirrorUrls) && task.mirrorUrls.length > 0;
+    const hasNewMirrors = Array.isArray(link.mirrorUrls) && link.mirrorUrls.length > 0;
 
     let pending: Promise<DownloadTaskSnapshot | null>;
     try {
@@ -379,6 +415,11 @@ export class LinkRefreshCoordinator {
         this.engine.updateUrlAndResume({
           id: task.id,
           url: link.url,
+          ...(hasNewMirrors
+            ? { mirrorUrls: link.mirrorUrls }
+            : hadMirrors
+              ? { mirrorUrls: [] }
+              : {}),
           headers,
           expectedStatus: 'expired'
         })

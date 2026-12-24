@@ -322,6 +322,7 @@ export class QuarkDriver implements PanDriver {
       filename,
       ...(sizeBytes !== undefined ? { sizeBytes } : {}),
       headers,
+      sourceRef: { panId: 'quark', fileId: entry.id, scope: 'drive' },
       panId: 'quark'
     };
   }

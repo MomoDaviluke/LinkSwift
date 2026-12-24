@@ -273,6 +273,7 @@ describe('AliyunDriver', () => {
       headers: {
         Referer: 'https://www.alipan.com/'
       },
+      sourceRef: { panId: 'aliyun', fileId: 'ali_file_1', scope: 'drive' },
       panId: 'aliyun'
     });
     expect(link.headers.Authorization).toBeUndefined();

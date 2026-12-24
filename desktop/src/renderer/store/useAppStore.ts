@@ -5,6 +5,8 @@ import { externalPushToast } from '../downloadFeedback';
 import type {
   AppConfig,
   AppConfigPatch,
+  BackupExportResult,
+  BackupImportResult,
   ClipboardLinkEvent,
   CommandFormat,
   DownloadStatus,
@@ -1507,6 +1509,70 @@ export function useAppStore() {
     }
   }, []);
 
+  const exportBackup = useCallback(async (): Promise<BackupExportResult> => {
+    const api = window.linkswift;
+    if (!api?.app?.exportBackup) {
+      return { canceled: false, error: '当前环境暂不支持导出备份' };
+    }
+    try {
+      const res = await api.app.exportBackup();
+      if (res.canceled) return res;
+      if (res.error) {
+        showToast({ level: 'error', text: res.error });
+        return res;
+      }
+      const mountsCount = res.counts?.webdavMounts ?? 0;
+      const ledgerCount = res.counts?.ledgerItems ?? 0;
+      showToast({
+        level: 'success',
+        text: `已导出无密备份（含 ${mountsCount} 个 WebDAV 挂载、${ledgerCount} 条资源台账）`
+      });
+      return res;
+    } catch (err) {
+      const msg = toErrorMessage(err, '导出备份失败');
+      showToast({ level: 'error', text: msg });
+      return { canceled: false, error: msg };
+    }
+  }, [showToast]);
+
+  const importBackup = useCallback(async (): Promise<BackupImportResult> => {
+    const api = window.linkswift;
+    if (!api?.app?.importBackup) {
+      return { canceled: false, error: '当前环境暂不支持导入备份' };
+    }
+    try {
+      const res = await api.app.importBackup();
+      if (res.canceled) return res;
+      if (res.error) {
+        showToast({ level: 'error', text: res.error });
+        return res;
+      }
+      await Promise.all([
+        api.app
+          .getConfig()
+          .then((fresh) => {
+            if (mountedRef.current && fresh) {
+              setConfig(fresh);
+            }
+          })
+          .catch(() => undefined),
+        refreshWebDavMounts(),
+        refreshDrivers(),
+        refreshLedger()
+      ]);
+      const info = res.imported;
+      showToast({
+        level: 'success',
+        text: `已恢复配置（WebDAV +${info?.webdavAdded ?? 0}/更新 ${info?.webdavUpdated ?? 0}，台账 ${info?.ledgerImported ?? 0} 条）`
+      });
+      return res;
+    } catch (err) {
+      const msg = toErrorMessage(err, '导入备份失败');
+      showToast({ level: 'error', text: msg });
+      return { canceled: false, error: msg };
+    }
+  }, [showToast, refreshWebDavMounts, refreshDrivers, refreshLedger]);
+
   const activePanState = useMemo(() => panStates[activePanId], [panStates, activePanId]);
 
   return {
@@ -1584,6 +1650,8 @@ export function useAppStore() {
     openPath,
     showInFolder,
     windowControl,
+    exportBackup,
+    importBackup,
     showToast,
     dismissToast
   };

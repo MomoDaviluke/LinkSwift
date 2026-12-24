@@ -3,6 +3,8 @@ import type {
   AppConfig,
   AppConfigPatch,
   AppVersionInfo,
+  BackupExportResult,
+  BackupImportResult,
   ClipboardLinkEvent,
   CommandFormat,
   DesktopApi,
@@ -64,7 +66,9 @@ const api: DesktopApi = {
     copyText: (text: string): Promise<boolean> => ipcRenderer.invoke('app:copy-text', text),
     windowControl: (action: WindowControlAction): Promise<void> =>
       ipcRenderer.invoke('app:window-control', action),
-    getVersionInfo: (): Promise<AppVersionInfo> => ipcRenderer.invoke('app:get-version-info')
+    getVersionInfo: (): Promise<AppVersionInfo> => ipcRenderer.invoke('app:get-version-info'),
+    exportBackup: (): Promise<BackupExportResult> => ipcRenderer.invoke('app:export-backup'),
+    importBackup: (): Promise<BackupImportResult> => ipcRenderer.invoke('app:import-backup')
   },
   pan: {
     switch: (panId: PanId): Promise<PanViewState> => ipcRenderer.invoke('pan:switch', panId),

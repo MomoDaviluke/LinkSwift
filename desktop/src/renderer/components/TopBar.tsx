@@ -5,6 +5,7 @@ import {
   ChevronDown,
   ChevronRight,
   Eraser,
+  Gamepad2,
   Globe,
   HardDrive,
   LayoutGrid,
@@ -42,6 +43,9 @@ export interface TopBarProps {
   activePanHasNativeDriver?: boolean;
   activePanDisplayMode?: DriverMode;
   activeWebDavMount?: WebDavMountPublic | null;
+  focusModeEnabled?: boolean;
+  focusModeSpeedLimitBps?: number;
+  onToggleFocusMode?: () => void;
   onSetPanDisplayMode?: (panId: PanId, mode: DriverMode) => void;
   onEditWebDavMount?: () => void;
   onPanAction: (action: PanNavAction) => void;
@@ -78,6 +82,9 @@ export const TopBar = memo(function TopBar({
   activePanHasNativeDriver = false,
   activePanDisplayMode = 'compat-web',
   activeWebDavMount = null,
+  focusModeEnabled = false,
+  focusModeSpeedLimitBps = 2 * 1024 * 1024,
+  onToggleFocusMode,
   onSetPanDisplayMode,
   onEditWebDavMount,
   onPanAction,
@@ -310,6 +317,27 @@ export const TopBar = memo(function TopBar({
         <div className="topbar-toast-slot">
           <Toast toast={toast} onAction={onToastAction} onDismiss={onDismissToast} />
         </div>
+
+        {onToggleFocusMode && (
+          <button
+            type="button"
+            className={`btn-soft no-drag${focusModeEnabled ? ' active' : ''}`}
+            onClick={onToggleFocusMode}
+            aria-pressed={focusModeEnabled}
+            title={
+              focusModeEnabled
+                ? `专注/游戏模式已开启（下载限速 ${+(focusModeSpeedLimitBps / (1024 * 1024)).toFixed(1)} MB/s），点击恢复原限速`
+                : `一键开启专注/游戏模式（下载限速 ${+(focusModeSpeedLimitBps / (1024 * 1024)).toFixed(1)} MB/s，避免抢占网络延迟）`
+            }
+          >
+            <Gamepad2 size={13} strokeWidth={2.1} />
+            <span>
+              {focusModeEnabled
+                ? `专注 ${+(focusModeSpeedLimitBps / (1024 * 1024)).toFixed(1)}M`
+                : '专注模式'}
+            </span>
+          </button>
+        )}
 
         {viewMode === 'pan' && !(activePanHasNativeDriver && activePanDisplayMode === 'native') && (
           <button

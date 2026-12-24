@@ -319,6 +319,7 @@ describe('XunleiDriver', () => {
         'https://cdn.sandai.net/dl/archive.zip?sig=2',
         'https://oss.aliyuncs.com/archive.zip?sig=3'
       ],
+      sourceRef: { panId: 'xunlei', fileId: 'xl_file_1', scope: 'drive' },
       panId: 'xunlei'
     });
     expect(link.headers.Authorization).toBeUndefined();

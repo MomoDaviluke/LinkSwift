@@ -7,7 +7,7 @@ import { app, BrowserWindow, session } from 'electron';
 import type { IDownloadEngine } from '../../src/main/download/engine-interface';
 import { UtilityDownloadEngineProxy } from '../../src/main/download/utility-engine-proxy';
 import { registerIpcHandlers, type RegisterIpcDeps } from '../../src/main/ipc';
-import { ConfigStore } from '../../src/main/store/config-store';
+import { ConfigStore, resolveEffectiveSpeedLimitBps } from '../../src/main/store/config-store';
 import { GMStore } from '../../src/main/store/gm-store';
 import { exercise } from './controls';
 
@@ -73,7 +73,7 @@ async function run(): Promise<{ workerPid: number }> {
     defaultDownloadDir: config.downloadDir,
     defaultThreads: config.defaultThreads,
     maxConcurrentTasks: config.maxConcurrentTasks,
-    speedLimitBps: config.speedLimitBps,
+    speedLimitBps: resolveEffectiveSpeedLimitBps(config),
     adaptiveConcurrency: config.adaptiveConcurrency,
     onTelemetry: payload => ipc?.broadcastTelemetry(payload)
   });

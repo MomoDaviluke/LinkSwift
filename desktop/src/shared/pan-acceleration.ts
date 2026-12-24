@@ -46,7 +46,44 @@ export const PAN_ACCELERATION_POLICIES: Record<PanId, PanAccelerationPolicy> = {
 };
 
 const VALID_PAN_IDS = new Set<string>(PANS.map((pan) => pan.id));
-const FILE_ID_PATTERN = /^\d{1,24}$/;
+const BAIDU_FILE_ID_PATTERN = /^\d{1,24}$/;
+const PAN123_FILE_ID_PATTERN = /^\d{1,32}$/;
+const TCLOUD_FILE_ID_PATTERN = /^-?\d{1,32}$/;
+const ALNUM_FILE_ID_PATTERN = /^[A-Za-z0-9_-]{1,64}$/;
+const MCLOUD_CONTROL_CHARS_RE = /[\x00-\x1f\x7f]/;
+const MCLOUD_MAX_ID_LENGTH = 128;
+
+const AUTO_REFRESH_DRIVE_PANS = new Set<PanId>([
+  'baidu',
+  'quark',
+  'uc',
+  'aliyun',
+  'pan123',
+  'tcloud',
+  'mcloud',
+  'xunlei',
+  'guangya'
+]);
+
+export function isValidSourceFileId(panId: PanId, fileId: string): boolean {
+  if (!fileId) return false;
+  switch (panId) {
+    case 'baidu':
+      return BAIDU_FILE_ID_PATTERN.test(fileId);
+    case 'pan123':
+      return PAN123_FILE_ID_PATTERN.test(fileId);
+    case 'tcloud':
+      return TCLOUD_FILE_ID_PATTERN.test(fileId);
+    case 'mcloud':
+      if (fileId.length > MCLOUD_MAX_ID_LENGTH) return false;
+      if (MCLOUD_CONTROL_CHARS_RE.test(fileId) || fileId.includes('\\') || fileId.includes('/')) {
+        return false;
+      }
+      return fileId !== '.' && fileId !== '..';
+    default:
+      return ALNUM_FILE_ID_PATTERN.test(fileId);
+  }
+}
 
 export function getPanAccelerationPolicy(panId: PanId | undefined): PanAccelerationPolicy | undefined {
   return panId ? PAN_ACCELERATION_POLICIES[panId] : undefined;
@@ -116,7 +153,7 @@ export function applyPanAcceleration(
   return out;
 }
 
-/** Only Baidu "my drive" files carry enough non-secret context for native link refresh. */
+/** Only Baidu "my drive" files carry enough non-secret context for BaiduLinkRefreshProvider. */
 export function canAutoRefreshBaiduTask(
   task: Pick<DownloadTaskSnapshot, 'panId' | 'sourceRef'>
 ): boolean {
@@ -124,8 +161,18 @@ export function canAutoRefreshBaiduTask(
     task.panId === 'baidu' &&
     task.sourceRef?.panId === 'baidu' &&
     task.sourceRef.scope === 'drive' &&
-    FILE_ID_PATTERN.test(task.sourceRef.fileId)
+    isValidSourceFileId('baidu', task.sourceRef.fileId)
   );
+}
+
+/** Drive-scoped tasks on any native cloud driver carry enough non-secret context for auto-refresh. */
+export function canAutoRefreshDriverTask(
+  task: Pick<DownloadTaskSnapshot, 'panId' | 'sourceRef'>
+): boolean {
+  if (!task.panId || !AUTO_REFRESH_DRIVE_PANS.has(task.panId)) return false;
+  if (!task.sourceRef || task.sourceRef.panId !== task.panId) return false;
+  if (task.sourceRef.scope !== 'drive') return false;
+  return isValidSourceFileId(task.panId, task.sourceRef.fileId);
 }
 
 /**
@@ -146,6 +193,6 @@ export function sanitizeDownloadSourceRef(raw: unknown, expectedPanId?: PanId): 
       : typeof rec.fileId === 'number' && Number.isSafeInteger(rec.fileId) && rec.fileId >= 0
         ? String(rec.fileId)
         : undefined;
-  if (!fileId || !FILE_ID_PATTERN.test(fileId)) return undefined;
+  if (!fileId || !isValidSourceFileId(panId, fileId)) return undefined;
   return { panId, fileId, scope: rec.scope };
 }

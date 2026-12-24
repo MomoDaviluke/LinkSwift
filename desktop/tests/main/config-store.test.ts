@@ -2,7 +2,14 @@ import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
-import { ConfigStore, createDefaultConfig } from '../../src/main/store/config-store';
+import {
+  ConfigStore,
+  DEFAULT_FOCUS_SPEED_LIMIT_BPS,
+  MAX_FOCUS_SPEED_LIMIT_BPS,
+  MIN_FOCUS_SPEED_LIMIT_BPS,
+  createDefaultConfig,
+  resolveEffectiveSpeedLimitBps
+} from '../../src/main/store/config-store';
 import { PANS } from '../../src/shared/pans';
 import type { PanId, StartupViewMode, ThemeMode } from '../../src/shared/types';
 
@@ -40,6 +47,8 @@ describe('createDefaultConfig', () => {
       defaultThreads: 16,
       maxConcurrentTasks: 3,
       speedLimitBps: 0,
+      focusModeEnabled: false,
+      focusModeSpeedLimitBps: DEFAULT_FOCUS_SPEED_LIMIT_BPS,
       theme: 'light',
       downloadDensity: 'standard',
       minimizeToTray: false,
@@ -380,5 +389,46 @@ describe('ConfigStore', () => {
     expect(reloaded.startupView).toBe('last-pan');
     expect(reloaded.viewIdleTimeoutMinutes).toBe(15);
     expect(reloaded.customSites).toHaveLength(12);
+  });
+
+  it('normalizes focusModeEnabled and focusModeSpeedLimitBps and computes effective speed limit without clobbering speedLimitBps', async () => {
+    const dir = makeTempDir();
+    const file = join(dir, 'focus.json');
+    const store = new ConfigStore(file, 'C:\\DL');
+
+    expect(store.get().focusModeEnabled).toBe(false);
+    expect(store.get().focusModeSpeedLimitBps).toBe(DEFAULT_FOCUS_SPEED_LIMIT_BPS);
+    expect(resolveEffectiveSpeedLimitBps(store.get())).toBe(0);
+
+    // Enable focus mode while regular speedLimitBps is 50 MiB/s -> regular limit stays intact
+    await store.update({
+      speedLimitBps: 50 * 1024 * 1024,
+      focusModeEnabled: true,
+      focusModeSpeedLimitBps: 3 * 1024 * 1024
+    });
+    expect(store.get().speedLimitBps).toBe(50 * 1024 * 1024);
+    expect(resolveEffectiveSpeedLimitBps(store.get())).toBe(3 * 1024 * 1024);
+
+    // Disable focus mode -> exact previous speedLimitBps is restored
+    await store.update({ focusModeEnabled: false });
+    expect(resolveEffectiveSpeedLimitBps(store.get())).toBe(50 * 1024 * 1024);
+
+    // Clamping boundaries & invalid inputs
+    await store.update({ focusModeSpeedLimitBps: 100 });
+    expect(store.get().focusModeSpeedLimitBps).toBe(MIN_FOCUS_SPEED_LIMIT_BPS);
+
+    await store.update({ focusModeSpeedLimitBps: 999 * 1024 * 1024 * 1024 });
+    expect(store.get().focusModeSpeedLimitBps).toBe(MAX_FOCUS_SPEED_LIMIT_BPS);
+
+    await store.update({ focusModeSpeedLimitBps: Number.NaN });
+    expect(store.get().focusModeSpeedLimitBps).toBe(MAX_FOCUS_SPEED_LIMIT_BPS);
+
+    await store.update({ focusModeEnabled: 'yes' as unknown as boolean });
+    expect(store.get().focusModeEnabled).toBe(false);
+
+    await store.flush();
+    expect(new ConfigStore(file, 'C:\\DL').get().focusModeSpeedLimitBps).toBe(
+      MAX_FOCUS_SPEED_LIMIT_BPS
+    );
   });
 });

@@ -404,6 +404,7 @@ export class TcloudDriver implements PanDriver {
       ...(sizeBytes !== undefined ? { sizeBytes } : {}),
       // Never forward Accesstoken or Cookie headers to CDN download URLs.
       headers: {},
+      sourceRef: { panId: 'tcloud', fileId: entry.id, scope: 'drive' },
       panId: 'tcloud'
     };
   }

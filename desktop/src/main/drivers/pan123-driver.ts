@@ -430,6 +430,7 @@ export class Pan123Driver implements PanDriver {
       ...(sizeBytes !== undefined ? { sizeBytes } : {}),
       // Never forward Authorization or LoginUuid headers to CDN download URLs.
       headers: {},
+      sourceRef: { panId: 'pan123', fileId: entry.id, scope: 'drive' },
       panId: 'pan123'
     };
   }

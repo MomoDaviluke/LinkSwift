@@ -183,6 +183,7 @@ describe('GuangyaDriver', () => {
       headers: {
         'User-Agent': GUANGYA_DOWNLOAD_UA
       },
+      sourceRef: { panId: 'guangya', fileId: 'gy_file_1', scope: 'drive' },
       panId: 'guangya'
     });
     expect(link.headers.Authorization).toBeUndefined();

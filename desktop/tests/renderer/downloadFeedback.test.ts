@@ -148,6 +148,8 @@ function createConfigFixture(adaptiveConcurrency: boolean): AppConfig {
     defaultThreads: 16,
     maxConcurrentTasks: 3,
     speedLimitBps: 0,
+    focusModeEnabled: false,
+    focusModeSpeedLimitBps: 2 * 1024 * 1024,
     theme: 'system',
     downloadDensity: 'standard',
     minimizeToTray: false,

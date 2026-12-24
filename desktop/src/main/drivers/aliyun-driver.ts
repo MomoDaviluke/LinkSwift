@@ -283,6 +283,7 @@ export class AliyunDriver implements PanDriver {
       headers: {
         Referer: ALIYUN_REFERER
       },
+      sourceRef: { panId: 'aliyun', fileId: entry.id, scope: 'drive' },
       panId: 'aliyun'
     };
   }

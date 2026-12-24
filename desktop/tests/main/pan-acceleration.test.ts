@@ -8,6 +8,7 @@ import {
   applyPanAcceleration,
   applyPanHeaderDefaults,
   canAutoRefreshBaiduTask,
+  canAutoRefreshDriverTask,
   getPanDownloadUserAgent,
   sanitizeDownloadSourceRef
 } from '../../src/shared/pan-acceleration';
@@ -97,6 +98,44 @@ describe('download source refs', () => {
     expect(canAutoRefreshBaiduTask({ panId: 'baidu', sourceRef: { panId: 'baidu', fileId: '42', scope: 'share' } })).toBe(false);
     expect(canAutoRefreshBaiduTask({ panId: 'baidu' })).toBe(false);
     expect(canAutoRefreshBaiduTask({ panId: 'quark', sourceRef: { panId: 'baidu', fileId: '42', scope: 'drive' } })).toBe(false);
+  });
+
+  it('validates per-pan alphanumeric source refs for all native cloud drivers', () => {
+    expect(sanitizeDownloadSourceRef({ panId: 'quark', fileId: 'fid_abc123', scope: 'drive' })).toEqual({
+      panId: 'quark',
+      fileId: 'fid_abc123',
+      scope: 'drive'
+    });
+    expect(sanitizeDownloadSourceRef({ panId: 'aliyun', fileId: '65f1a2b3-c4d5', scope: 'drive' })).toEqual({
+      panId: 'aliyun',
+      fileId: '65f1a2b3-c4d5',
+      scope: 'drive'
+    });
+    expect(sanitizeDownloadSourceRef({ panId: 'tcloud', fileId: '-11', scope: 'drive' })).toEqual({
+      panId: 'tcloud',
+      fileId: '-11',
+      scope: 'drive'
+    });
+    expect(sanitizeDownloadSourceRef({ panId: 'mcloud', fileId: '00019700101000000001', scope: 'drive' })).toEqual({
+      panId: 'mcloud',
+      fileId: '00019700101000000001',
+      scope: 'drive'
+    });
+    expect(sanitizeDownloadSourceRef({ panId: 'quark', fileId: '../escape', scope: 'drive' })).toBeUndefined();
+    expect(sanitizeDownloadSourceRef({ panId: 'mcloud', fileId: 'a/b', scope: 'drive' })).toBeUndefined();
+    expect(sanitizeDownloadSourceRef({ panId: 'pan123', fileId: 'not-numeric', scope: 'drive' })).toBeUndefined();
+    expect(
+      canAutoRefreshDriverTask({
+        panId: 'quark',
+        sourceRef: { panId: 'quark', fileId: 'fid_abc123', scope: 'drive' }
+      })
+    ).toBe(true);
+    expect(
+      canAutoRefreshDriverTask({
+        panId: 'lanzou',
+        sourceRef: { panId: 'lanzou', fileId: 'abc123', scope: 'drive' }
+      })
+    ).toBe(false);
   });
 });
 

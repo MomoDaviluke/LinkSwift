@@ -347,6 +347,7 @@ export class McloudDriver implements PanDriver {
       ...(sizeBytes !== undefined ? { sizeBytes } : {}),
       // Never forward Authorization or Cookie headers to CDN download URLs.
       headers: {},
+      sourceRef: { panId: 'mcloud', fileId: entry.id, scope: 'drive' },
       panId: 'mcloud'
     };
   }

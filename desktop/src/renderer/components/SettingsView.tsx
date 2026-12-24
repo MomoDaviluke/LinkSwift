@@ -3,6 +3,7 @@ import {
   ArrowDown,
   ArrowUp,
   CheckCircle2,
+  Download,
   Eye,
   EyeOff,
   FolderOpen,
@@ -18,10 +19,12 @@ import {
   RotateCcw,
   Save,
   Send,
+  ShieldCheck,
   Sliders,
   Star,
   Sun,
   Trash2,
+  Upload,
   Wifi,
   XCircle
 } from 'lucide-react';
@@ -33,6 +36,8 @@ import type {
   AppConfigPatch,
   AppVersionInfo,
   Aria2ServerConfig,
+  BackupExportResult,
+  BackupImportResult,
   BitCometConfig,
   CustomSiteEntry,
   ExternalPushTarget,
@@ -68,6 +73,8 @@ export interface SettingsViewProps {
     target: ExternalPushTarget,
     override?: Partial<AppConfig['external']>
   ) => Promise<ExternalTestResult>;
+  onExportBackup?: () => Promise<BackupExportResult>;
+  onImportBackup?: () => Promise<BackupImportResult>;
 }
 
 const DEFAULT_RUNTIME_STATS: PanRuntimeStats = {
@@ -102,7 +109,9 @@ export function SettingsView({
   onSelectDirectory,
   onOpenPath,
   onHibernateIdle,
-  onTestExternal
+  onTestExternal,
+  onExportBackup,
+  onImportBackup
 }: SettingsViewProps) {
   const [extTab, setExtTab] = useState<ExternalTab>('aria2');
   const [versionInfo, setVersionInfo] = useState<AppVersionInfo | null>(null);
@@ -110,6 +119,17 @@ export function SettingsView({
   const [newSiteUrl, setNewSiteUrl] = useState('');
   const [newSiteError, setNewSiteError] = useState<string | null>(null);
   const [addingSite, setAddingSite] = useState(false);
+  const [backupBusy, setBackupBusy] = useState<'export' | 'import' | null>(null);
+  const [backupStatus, setBackupStatus] = useState<{ ok: boolean; text: string } | null>(null);
+  const [importSyncTick, setImportSyncTick] = useState(0);
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   const panOrderRef = useRef<PanId[]>(getDefaultPanOrder());
   const hiddenPansRef = useRef<PanId[]>([]);
@@ -122,6 +142,7 @@ export function SettingsView({
   configRef.current = config;
 
   const [speedLimitMb, setSpeedLimitMb] = useState<string>('0');
+  const [focusSpeedLimitMb, setFocusSpeedLimitMb] = useState<string>('2');
   const [aria2Draft, setAria2Draft] = useState<Aria2ServerConfig[]>([]);
   const [abdmDraft, setAbdmDraft] = useState<AbdmConfig>({
     rpcUrl: 'http://127.0.0.1:15151',
@@ -145,6 +166,7 @@ export function SettingsView({
 
   const dirtyRef = useRef({
     speed: false,
+    focusSpeed: false,
     aria2: false,
     abdm: false,
     bitcomet: false,
@@ -156,6 +178,10 @@ export function SettingsView({
     if (!dirtyRef.current.speed) {
       const mbVal = config.speedLimitBps > 0 ? +(config.speedLimitBps / MB).toFixed(2) : 0;
       setSpeedLimitMb(String(mbVal));
+    }
+    if (!dirtyRef.current.focusSpeed) {
+      const focusMb = +(config.focusModeSpeedLimitBps / MB).toFixed(2);
+      setFocusSpeedLimitMb(String(focusMb));
     }
     if (!dirtyRef.current.aria2) {
       setAria2Draft(config.external.aria2.map((s) => ({ ...s })));
@@ -180,7 +206,7 @@ export function SettingsView({
         ? config.customSites.map((s) => ({ ...s }))
         : [];
     }
-  }, [config]);
+  }, [config, importSyncTick]);
 
   useEffect(() => {
     const api = window.linkswift;
@@ -232,6 +258,23 @@ export function SettingsView({
     const saved = await onUpdateConfig({ speedLimitBps: bps });
     if (saved) {
       dirtyRef.current.speed = false;
+    }
+  };
+
+  const handleCommitFocusSpeedLimit = async (overrideMb?: number) => {
+    const parsed = overrideMb ?? Number.parseFloat(focusSpeedLimitMb);
+    const safeMb = Number.isFinite(parsed)
+      ? clamp(Math.round(parsed * 100) / 100, 0.1, 1024)
+      : 2;
+    setFocusSpeedLimitMb(String(safeMb));
+    const bps = Math.round(safeMb * MB);
+    if (bps === config.focusModeSpeedLimitBps) {
+      dirtyRef.current.focusSpeed = false;
+      return;
+    }
+    const saved = await onUpdateConfig({ focusModeSpeedLimitBps: bps }, true);
+    if (saved) {
+      dirtyRef.current.focusSpeed = false;
     }
   };
 
@@ -1153,6 +1196,68 @@ export function SettingsView({
 
           <div className="setting-row">
             <div className="setting-info">
+              <div className="setting-label">专注 / 游戏模式一键限速</div>
+              <div className="setting-help">
+                开启时立即套用下方专注限速，避免下载抢占游戏延迟或会议带宽；关闭后精准恢复上方常规限速
+              </div>
+            </div>
+            <div className="setting-control">
+              <div className="range-wrap range-wrap-presets">
+                <div className="preset-group" role="group" aria-label="专注限速预设">
+                  {[1, 2, 5, 10].map((mb) => {
+                    const targetBps = mb * MB;
+                    return (
+                      <button
+                        key={mb}
+                        type="button"
+                        className={`preset-pill${config.focusModeSpeedLimitBps === targetBps ? ' active' : ''}`}
+                        onClick={() => void handleCommitFocusSpeedLimit(mb)}
+                      >
+                        {mb} MB/s
+                      </button>
+                    );
+                  })}
+                </div>
+                <div className="num-input-wrap">
+                  <input
+                    type="number"
+                    min={0.1}
+                    max={1024}
+                    step={0.5}
+                    aria-label="专注模式限速 MB/s"
+                    className="text-input"
+                    value={focusSpeedLimitMb}
+                    onChange={(e) => {
+                      dirtyRef.current.focusSpeed = true;
+                      setFocusSpeedLimitMb(e.target.value);
+                    }}
+                    onBlur={() => void handleCommitFocusSpeedLimit()}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter') {
+                        void handleCommitFocusSpeedLimit();
+                      }
+                    }}
+                  />
+                  <span className="push-label">MB/s</span>
+                </div>
+                <button
+                  type="button"
+                  role="switch"
+                  aria-label="专注 / 游戏模式一键限速"
+                  aria-checked={config.focusModeEnabled}
+                  className={`switch${config.focusModeEnabled ? ' on' : ''}`}
+                  onClick={() =>
+                    void onUpdateConfig({ focusModeEnabled: !config.focusModeEnabled }, true)
+                  }
+                >
+                  <span className="switch-thumb" />
+                </button>
+              </div>
+            </div>
+          </div>
+
+          <div className="setting-row">
+            <div className="setting-info">
               <div className="setting-label">自动接管 LinkSwift 增强下载</div>
               <div className="setting-help">
                 在网盘内触发 LinkSwift 直链下载时，自动送入内置多线程下载引擎并携带完整请求头
@@ -1550,7 +1655,106 @@ export function SettingsView({
           )}
         </section>
 
-        {/* Card 4: About */}
+        {/* Card 4: Portable Backup & Migration */}
+        <section className="settings-card">
+          <div className="settings-card-head">
+            <div>
+              <div className="settings-card-title">
+                <ShieldCheck size={16} strokeWidth={2.1} />
+                <span>配置与台账无密迁移</span>
+              </div>
+              <div className="settings-card-desc">
+                导出或恢复偏好设置、自定义站点、WebDAV 挂载列表与跨盘资源台账，方便便携版换机迁移
+              </div>
+            </div>
+          </div>
+
+          <div className="setting-row">
+            <div className="setting-info">
+              <div className="setting-label">无密备份文件（JSON）</div>
+              <div className="setting-help">
+                导出严格剥离所有密码、Token、Aria2 Secret 与 Cookie；导入时保留本机既有加密密码与有效下载目录
+              </div>
+            </div>
+            <div className="setting-control">
+              <button
+                type="button"
+                className="btn-soft"
+                disabled={backupBusy !== null || !onExportBackup}
+                onClick={() => {
+                  if (!onExportBackup) return;
+                  setBackupBusy('export');
+                  setBackupStatus(null);
+                  void onExportBackup()
+                    .then((res) => {
+                      if (!mountedRef.current || res.canceled) return;
+                      if (res.error) {
+                        setBackupStatus({ ok: false, text: res.error });
+                      } else {
+                        setBackupStatus({
+                          ok: true,
+                          text: `已导出无密备份（WebDAV ${res.counts?.webdavMounts ?? 0} 个 · 台账 ${res.counts?.ledgerItems ?? 0} 条）`
+                        });
+                      }
+                    })
+                    .finally(() => {
+                      if (mountedRef.current) setBackupBusy(null);
+                    });
+                }}
+              >
+                <Download size={13} />
+                <span>{backupBusy === 'export' ? '导出中…' : '导出无密备份'}</span>
+              </button>
+              <button
+                type="button"
+                className="btn-cta"
+                disabled={backupBusy !== null || !onImportBackup}
+                onClick={() => {
+                  if (!onImportBackup) return;
+                  setBackupBusy('import');
+                  setBackupStatus(null);
+                  void onImportBackup()
+                    .then((res) => {
+                      if (!mountedRef.current || res.canceled) return;
+                      if (res.error) {
+                        setBackupStatus({ ok: false, text: res.error });
+                      } else {
+                        dirtyRef.current = {
+                          speed: false,
+                          focusSpeed: false,
+                          aria2: false,
+                          abdm: false,
+                          bitcomet: false,
+                          idm: false
+                        };
+                        setImportSyncTick((n) => n + 1);
+                        const info = res.imported;
+                        setBackupStatus({
+                          ok: true,
+                          text: `已恢复配置（新增挂载 ${info?.webdavAdded ?? 0} · 更新 ${info?.webdavUpdated ?? 0} · 跳过 ${info?.webdavSkipped ?? 0} · 台账 ${info?.ledgerImported ?? 0} 条）`
+                        });
+                      }
+                    })
+                    .finally(() => {
+                      if (mountedRef.current) setBackupBusy(null);
+                    });
+                }}
+              >
+                <Upload size={13} />
+                <span>{backupBusy === 'import' ? '导入中…' : '导入备份恢复'}</span>
+              </button>
+            </div>
+          </div>
+
+          {backupStatus && (
+            <div className={`test-result ${backupStatus.ok ? 'ok' : 'fail'}`}>
+              {backupStatus.ok ? <CheckCircle2 size={14} /> : <XCircle size={14} />}
+              <span>{backupStatus.text}</span>
+            </div>
+          )}
+        </section>
+
+        {/* Card 5: About */}
         <section className="settings-card">
           <div className="settings-card-head">
             <div>
