@@ -1,9 +1,9 @@
 {
   "name": "linkswift-desktop",
-  "version": "1.0.0",
+  "version": "2.0.0",
   "private": true,
   "main": "./out/main/index.js",
-  "description": "LinkSwift Desktop - 9大网盘直链高速下载桌面端",
+  "description": "LinkSwift Desktop - 10大网盘直链高速下载桌面端",
   "author": "LinkSwift",
   "license": "AGPL-3.0-or-later",
   "scripts": {

@@ -1,7 +1,8 @@
 import { SpeedTrend } from './SpeedTrend';
-import { memo, useCallback, useEffect, useMemo, useState } from 'react';
+import { memo, useCallback, useDeferredValue, useEffect, useMemo, useRef, useState } from 'react';
 import {
-  Check, ChevronDown, FileText, List, Rows3, Search, ArrowDownToLine,
+  Check, ChevronDown, FileArchive, FileAudio, FileCode, FileImage, FileText, FileVideo,
+  List, Rows3, Search, ArrowDownToLine,
   Copy,
   Download,
   ExternalLink,
@@ -132,6 +133,17 @@ function deriveFilenameFromUrl(rawUrl: string): string {
   return 'download.bin';
 }
 
+function getFileIcon(filename: string) {
+  const dot = filename.lastIndexOf('.');
+  const ext = dot >= 0 ? filename.slice(dot + 1).toLowerCase() : '';
+  if (/^(zip|rar|7z|tar|gz|xz|bz2|iso|dmg)$/.test(ext)) return FileArchive;
+  if (/^(mp4|mkv|avi|mov|wmv|flv|webm|m4v)$/.test(ext)) return FileVideo;
+  if (/^(mp3|flac|wav|aac|ogg|m4a|wma)$/.test(ext)) return FileAudio;
+  if (/^(png|jpe?g|gif|webp|svg|bmp|ico|heic)$/.test(ext)) return FileImage;
+  if (/^(exe|msi|apk|deb|rpm|appimage|js|ts|tsx|py|go|rs|java|json|yaml|yml|sh|bat|ps1)$/.test(ext)) return FileCode;
+  return FileText;
+}
+
 export function DownloadCenter({
   config, onDensity, onOpenLogs,
   tasks,
@@ -155,15 +167,16 @@ export function DownloadCenter({
   const [newFormOpen, setNewFormOpen] = useState(false);
   const [newUrl, setNewUrl] = useState('');
   const [newFilename, setNewFilename] = useState('');
-  const [newThreads, setNewThreads] = useState<number>(config?.defaultThreads ?? 8);
+  const [newThreads, setNewThreads] = useState<number>(config?.defaultThreads ?? 16);
   const [submitting, setSubmitting] = useState(false);
 
   const [query, setQuery] = useState('');
+  const deferredQuery = useDeferredValue(query);
   const [expanded, setExpanded] = useState<string | null>(null);
   const density = config?.downloadDensity ?? 'standard';
   const toggle = useCallback((id: string) => setExpanded(prev => prev === id ? null : id), []);
-  const [renewUrls, setRenewUrls] = useState<Record<string, string>>({});
-  const [renewBusyId, setRenewBusyId] = useState<string | null>(null);
+  const scrollRef = useRef<HTMLDivElement | null>(null);
+  const [scrollState, setScrollState] = useState({ scrollTop: 0, viewportHeight: 600 });
 
   useEffect(() => {
     if (config?.defaultThreads) {
@@ -172,10 +185,10 @@ export function DownloadCenter({
   }, [config?.defaultThreads]);
 
   const matches = useMemo(() => {
-    const term = query.trim().toLowerCase();
+    const term = deferredQuery.trim().toLowerCase();
     return term ? tasks.filter(t => t.filename.toLowerCase().includes(term)
       || (t.panId ? getPanMeta(t.panId).name : '直链').toLowerCase().includes(term)) : tasks;
-  }, [tasks, query]);
+  }, [tasks, deferredQuery]);
 
   const counts = useMemo(() => {
     let active = 0, paused = 0;
@@ -190,6 +203,11 @@ export function DownloadCenter({
     return { all: matches.length, active, paused, completed, issue };
   }, [matches]);
 
+  const hasCompleted = useMemo(
+    () => (deferredQuery.trim() === '' ? counts.completed > 0 : tasks.some((t) => t.status === 'completed')),
+    [deferredQuery, counts.completed, tasks]
+  );
+
   const filteredTasks = useMemo(() => {
     if (filter === 'all') return matches;
     if (filter === 'active') return matches.filter((t) => isActiveGroup(t.status));
@@ -197,6 +215,56 @@ export function DownloadCenter({
     if (filter === 'completed') return matches.filter((t) => t.status === 'completed');
     return matches.filter((t) => isIssueGroup(t.status));
   }, [matches, filter]);
+
+  useEffect(() => {
+    const el = scrollRef.current;
+    if (!el) return;
+    let rafId = 0;
+    const syncScroll = () => {
+      rafId = 0;
+      const nextTop = el.scrollTop;
+      const nextHeight = el.clientHeight || 600;
+      setScrollState((prev) =>
+        prev.scrollTop === nextTop && prev.viewportHeight === nextHeight
+          ? prev
+          : { scrollTop: nextTop, viewportHeight: nextHeight }
+      );
+    };
+    const onScroll = () => {
+      if (!rafId) rafId = window.requestAnimationFrame(syncScroll);
+    };
+    syncScroll();
+    el.addEventListener('scroll', onScroll, { passive: true });
+    const observer = new ResizeObserver(onScroll);
+    observer.observe(el);
+    return () => {
+      if (rafId) window.cancelAnimationFrame(rafId);
+      el.removeEventListener('scroll', onScroll);
+      observer.disconnect();
+    };
+  }, [filteredTasks.length > 0]);
+
+  useEffect(() => {
+    const el = scrollRef.current;
+    if (el) el.scrollTop = 0;
+    setScrollState((prev) => (prev.scrollTop === 0 ? prev : { ...prev, scrollTop: 0 }));
+  }, [filter, deferredQuery]);
+
+  const rowHeight = density === 'compact' ? 47 : 64;
+  const shouldVirtualize = filteredTasks.length > VIRTUAL_THRESHOLD;
+  const { visibleTasks, topSpacerPx, bottomSpacerPx } = useMemo(() => {
+    if (!shouldVirtualize) {
+      return { visibleTasks: filteredTasks, topSpacerPx: 0, bottomSpacerPx: 0 };
+    }
+    const startIndex = Math.max(0, Math.floor(scrollState.scrollTop / rowHeight) - VIRTUAL_OVERSCAN);
+    const visibleCount = Math.ceil(Math.max(scrollState.viewportHeight, 300) / rowHeight) + VIRTUAL_OVERSCAN * 2;
+    const endIndex = Math.min(filteredTasks.length, startIndex + visibleCount);
+    return {
+      visibleTasks: filteredTasks.slice(startIndex, endIndex),
+      topSpacerPx: startIndex * rowHeight,
+      bottomSpacerPx: (filteredTasks.length - endIndex) * rowHeight
+    };
+  }, [filteredTasks, shouldVirtualize, scrollState.scrollTop, scrollState.viewportHeight, rowHeight]);
 
   const trimmedNewUrl = newUrl.trim();
   const canSubmitNew = isHttpUrl(trimmedNewUrl) && !submitting;
@@ -236,29 +304,14 @@ export function DownloadCenter({
     });
   };
 
-  const handleRenewSubmit = useCallback(async (taskId: string) => {
-    const nextUrl = (renewUrls[taskId] || '').trim();
-    if (!isHttpUrl(nextUrl) || renewBusyId === taskId) return;
-    setRenewBusyId(taskId);
-    try {
-      const ok = await onUpdateUrl({ id: taskId, url: nextUrl });
-      if (ok) {
-        setRenewUrls((prev) => {
-          const next = { ...prev };
-          delete next[taskId];
-          return next;
-        });
-      }
-    } finally {
-      setRenewBusyId(null);
-    }
-  }, [renewBusyId, renewUrls, onUpdateUrl]);
-
   return (
     <section className="downloads view-enter" data-density={density} aria-label="下载中心">
       <div className="download-tools">
         <div className="total-speed" title="当前总下载速度">
-          <ArrowDownToLine size={20} />{formatSpeed(totalSpeedBps)}
+          <span className="speed-icon-badge" data-active={totalSpeedBps > 0 ? 'true' : 'false'}>
+            <ArrowDownToLine size={16} strokeWidth={2.2} />
+          </span>
+          {formatSpeed(totalSpeedBps)}
         </div>
         <SpeedTrend samples={speedHistory}/>
         <div className="density" role="group" aria-label="列表密度">
@@ -409,7 +462,7 @@ export function DownloadCenter({
         </div>
       )}
 
-      <div className="task-scroll">
+      <div ref={scrollRef} className="task-scroll">
       {/* Task Cards or Empty State */}
       {filteredTasks.length === 0 ? (
         <div className="empty-state">
@@ -424,7 +477,7 @@ export function DownloadCenter({
               ? '在任意网盘页面点击 LinkSwift 直链下载，或按 Ctrl+K 粘贴分享口令 / HTTP 直链即可开始多线程高速下载。'
               : '试试其他关键词，或切换上方的状态筛选。'}
           </div>
-          <div className="toolbar-actions" style={{ marginTop: 4 }}>
+          <div className="toolbar-actions toolbar-actions-top">
             <button
               type="button"
               className="btn-cta"
@@ -442,18 +495,19 @@ export function DownloadCenter({
           </div>
         </div>
       ) : (
-        <div className="task-list">
+        <div className="task-list" data-total-count={filteredTasks.length}>
           <div className="task-grid task-head">
             <span>文件 / 来源</span><span>进度</span><span>速度</span><span>剩余时间</span><span>操作</span>
           </div>
-          {filteredTasks.map(task => (
+          {topSpacerPx > 0 && <div style={{ height: topSpacerPx }} aria-hidden="true" />}
+          {visibleTasks.map(task => (
             <TaskRow key={task.id} task={task} expanded={expanded === task.id} toggle={toggle}
               onPause={onPause} onResume={onResume} onRetry={onRetry} onRemove={onRemove}
+              onUpdateUrl={onUpdateUrl}
               onCopyCommand={onCopyCommand} onPushExternal={onPushExternal}
-              onOpenPath={onOpenPath} onShowInFolder={onShowInFolder}
-              renewValue={renewUrls[task.id] ?? ''} setRenewUrls={setRenewUrls}
-              renewBusy={renewBusyId === task.id} handleRenewSubmit={handleRenewSubmit} />
+              onOpenPath={onOpenPath} onShowInFolder={onShowInFolder} />
           ))}
+          {bottomSpacerPx > 0 && <div style={{ height: bottomSpacerPx }} aria-hidden="true" />}
         </div>
       )}
       </div>
@@ -465,7 +519,7 @@ export function DownloadCenter({
           <button
             type="button"
             className="btn-soft"
-            disabled={!tasks.some(t => t.status === 'completed')}
+            disabled={!hasCompleted}
             onClick={onClearCompleted}
           >
             <Trash2 size={13} />
@@ -476,22 +530,23 @@ export function DownloadCenter({
   );
 }
 
+const VIRTUAL_THRESHOLD = 60;
+const VIRTUAL_OVERSCAN = 8;
+
 type TaskRowProps = Pick<DownloadCenterProps, 'onPause' | 'onResume' | 'onRetry' | 'onRemove' |
-  'onCopyCommand' | 'onPushExternal' | 'onOpenPath' | 'onShowInFolder'> & {
+  'onUpdateUrl' | 'onCopyCommand' | 'onPushExternal' | 'onOpenPath' | 'onShowInFolder'> & {
   task: DownloadTaskSnapshot;
   expanded: boolean;
   toggle: (id: string) => void;
-  renewValue: string;
-  setRenewUrls: React.Dispatch<React.SetStateAction<Record<string, string>>>;
-  renewBusy: boolean;
-  handleRenewSubmit: (id: string) => void;
 };
 
 const TaskRow = memo(function TaskRow({
-  task, expanded, toggle, onPause, onResume, onRetry, onRemove, onCopyCommand,
-  onPushExternal, onOpenPath, onShowInFolder, renewValue, setRenewUrls, renewBusy, handleRenewSubmit
+  task, expanded, toggle, onPause, onResume, onRetry, onRemove, onUpdateUrl,
+  onCopyCommand, onPushExternal, onOpenPath, onShowInFolder
 }: TaskRowProps) {
   const [openMenu, setOpenMenu] = useState<MenuKind | null>(null);
+  const [renewValue, setRenewValue] = useState('');
+  const [renewBusy, setRenewBusy] = useState(false);
   useEffect(() => {
     if (!openMenu) return;
     if (!expanded) { setOpenMenu(null); return; }
@@ -502,6 +557,19 @@ const TaskRow = memo(function TaskRow({
     return () => document.removeEventListener('pointerdown', close);
   }, [expanded, openMenu]);
   const toggleMenu = (kind: MenuKind) => setOpenMenu(prev => prev === kind ? null : kind);
+  const handleRenewSubmit = async () => {
+    const nextUrl = renewValue.trim();
+    if (!isHttpUrl(nextUrl) || renewBusy) return;
+    setRenewBusy(true);
+    try {
+      const ok = await onUpdateUrl({ id: task.id, url: nextUrl });
+      if (ok) {
+        setRenewValue('');
+      }
+    } finally {
+      setRenewBusy(false);
+    }
+  };
   const statusInfo = getStatusBadge(task.status, task.errorMessage);
   const panMeta = task.panId ? getPanMeta(task.panId) : null;
   const pct =
@@ -517,16 +585,18 @@ const TaskRow = memo(function TaskRow({
   const size = formatBytes(task.downloadedBytes) +
     (task.totalBytes > 0 ? ' / ' + formatBytes(task.totalBytes) : '');
   const ext = task.filename.lastIndexOf('.');
+  const isSplitName = ext > 0 && task.filename.length - ext <= 10;
   const eta = task.status === 'downloading' ? formatEta(task.etaSeconds).replace('h ', '时').replace('m ', '分').replace('m','分').replace('s','秒') : '—';
-  const gigabit = formatGigabitDiagnostics(task);
+  const gigabit = expanded ? formatGigabitDiagnostics(task) : null;
+  const FileIcon = getFileIcon(task.filename);
   return (
     <article className="task-card" data-status={task.status} data-expanded={expanded}>
       <div className="task-grid task-line">
         <button className="task-title-wrap" onClick={() => toggle(task.id)} aria-expanded={expanded}
           title={task.filename}>
-          <span className="file-icon" style={{color: panMeta?.accentColor}}><FileText size={18}/></span>
+          <span className="file-icon" style={{color: panMeta?.accentColor}}><FileIcon size={18}/></span>
           <span className="task-title-meta">
-            <span className="task-filename">{ext > 0 && task.filename.length - ext <= 10 ? <><span>{task.filename.slice(0,ext)}</span><span>{task.filename.slice(ext)}</span></> : task.filename}</span>
+            <span className={isSplitName ? 'task-filename task-filename-split' : 'task-filename'}>{isSplitName ? <><span>{task.filename.slice(0,ext)}</span><span>{task.filename.slice(ext)}</span></> : task.filename}</span>
             <span className="task-submeta">
               <span className={'status-chip ' + statusInfo.tone}>{statusInfo.label}</span>
               <span>{panMeta?.name ?? '直链'}</span>
@@ -612,12 +682,10 @@ const TaskRow = memo(function TaskRow({
               className="text-input mono"
               placeholder="粘贴新直链 URL 续传…"
               value={renewValue}
-              onChange={(e) =>
-                setRenewUrls((prev) => ({ ...prev, [task.id]: e.target.value }))
-              }
+              onChange={(e) => setRenewValue(e.target.value)}
               onKeyDown={(e) => {
                 if (e.key === 'Enter') {
-                  void handleRenewSubmit(task.id);
+                  void handleRenewSubmit();
                 }
               }}
             />
@@ -625,7 +693,7 @@ const TaskRow = memo(function TaskRow({
               type="button"
               className="btn-cta"
               disabled={!isHttpUrl(renewValue) || renewBusy}
-              onClick={() => void handleRenewSubmit(task.id)}
+              onClick={() => void handleRenewSubmit()}
             >
               <RefreshCw size={12.5} />
               <span>{renewBusy ? '续传中…' : '更新直链续传'}</span>
@@ -644,9 +712,9 @@ const TaskRow = memo(function TaskRow({
             <span>响应流　{task.liveStreams ?? '—'}</span>
             <span title="上一采样周期内有数据传输的响应流">有数据传输　{task.transferCount ?? '暂无采样'}</span>
             <span>本次重试　{task.retryCount ?? '—'}</span>
-            <span>目标并发　{gigabit.targetThreads}</span>
-            <span>边缘节点　{gigabit.endpointCount}</span>
-            <span>风控降档　{gigabit.throttleCount}</span>
+            <span>目标并发　{gigabit!.targetThreads}</span>
+            <span>边缘节点　{gigabit!.endpointCount}</span>
+            <span>风控降档　{gigabit!.throttleCount}</span>
           </div>
           {task.segments.length > 0 && (
             <div

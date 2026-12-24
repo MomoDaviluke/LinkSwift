@@ -1,14 +1,28 @@
 import { clamp, MAX_DOWNLOAD_THREADS } from '../../shared/format';
+import { isHttpUrl, PANS } from '../../shared/pans';
 import type {
   AbdmConfig,
   AppConfig,
   AppConfigPatch,
   Aria2ServerConfig,
   BitCometConfig,
+  CustomSiteEntry,
   IdmConfig,
+  PanId,
+  StartupViewMode,
   ThemeMode
 } from '../../shared/types';
 import { AtomicJsonWriter, readJsonSafe } from './atomic-json';
+
+const ALL_PAN_IDS: readonly PanId[] = PANS.map((pan) => pan.id);
+const VALID_PAN_IDS = new Set<PanId>(ALL_PAN_IDS);
+const MAX_CUSTOM_SITES = 12;
+const MAX_CUSTOM_SITE_URL_LENGTH = 2048;
+const MAX_CUSTOM_SITE_NAME_LENGTH = 40;
+const MAX_CUSTOM_SITE_ID_LENGTH = 64;
+const CONTROL_CHARS_RE = /[\x00-\x1f\x7f]/g;
+const HAS_CONTROL_CHARS_RE = /[\x00-\x1f\x7f]/;
+const HEX_COLOR_RE = /^#[0-9a-fA-F]{3}(?:[0-9a-fA-F]{3})?$/;
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
@@ -20,6 +34,109 @@ function pickString(value: unknown, fallback: string): string {
 
 function isThemeMode(value: unknown): value is ThemeMode {
   return value === 'light' || value === 'dark' || value === 'system';
+}
+
+function isStartupViewMode(value: unknown): value is StartupViewMode {
+  return value === 'hub' || value === 'downloads' || value === 'last-pan';
+}
+
+function isPanId(value: unknown): value is PanId {
+  return typeof value === 'string' && VALID_PAN_IDS.has(value as PanId);
+}
+
+function sanitizeShortText(raw: unknown, maxLen: number): string {
+  if (typeof raw !== 'string') return '';
+  return raw.replace(CONTROL_CHARS_RE, '').trim().slice(0, maxLen);
+}
+
+function normalizePanOrder(raw: unknown, fallback: PanId[]): PanId[] {
+  const source = Array.isArray(raw) ? raw : fallback;
+  const seen = new Set<PanId>();
+  const ordered: PanId[] = [];
+
+  for (const item of source) {
+    if (isPanId(item) && !seen.has(item)) {
+      seen.add(item);
+      ordered.push(item);
+    }
+  }
+
+  for (const panId of ALL_PAN_IDS) {
+    if (!seen.has(panId)) {
+      seen.add(panId);
+      ordered.push(panId);
+    }
+  }
+
+  return ordered;
+}
+
+function normalizeHiddenPans(raw: unknown, fallback: PanId[]): PanId[] {
+  if (!Array.isArray(raw)) {
+    return [...fallback];
+  }
+
+  const seen = new Set<PanId>();
+  const hidden: PanId[] = [];
+  for (const item of raw) {
+    if (isPanId(item) && !seen.has(item)) {
+      seen.add(item);
+      hidden.push(item);
+    }
+  }
+  return hidden;
+}
+
+function normalizeCustomSites(raw: unknown, fallback: CustomSiteEntry[]): CustomSiteEntry[] {
+  if (!Array.isArray(raw)) {
+    return structuredClone(fallback);
+  }
+
+  const normalized: CustomSiteEntry[] = [];
+  const usedIds = new Set<string>();
+
+  for (let i = 0; i < raw.length && normalized.length < MAX_CUSTOM_SITES; i++) {
+    const item = raw[i];
+    if (!isRecord(item)) continue;
+
+    if (typeof item.url !== 'string') continue;
+    const rawUrl = item.url.trim();
+    if (!rawUrl || rawUrl.length > MAX_CUSTOM_SITE_URL_LENGTH || HAS_CONTROL_CHARS_RE.test(rawUrl)) {
+      continue;
+    }
+    if (!isHttpUrl(rawUrl)) continue;
+
+    let hostname = '';
+    try {
+      const parsed = new URL(rawUrl);
+      if (parsed.username || parsed.password) continue;
+      hostname = parsed.hostname;
+    } catch {
+      continue;
+    }
+
+    const baseId = sanitizeShortText(item.id, MAX_CUSTOM_SITE_ID_LENGTH) || `site-${normalized.length + 1}`;
+    let id = baseId;
+    let suffix = 2;
+    while (usedIds.has(id)) {
+      id = `${baseId.slice(0, MAX_CUSTOM_SITE_ID_LENGTH - 4)}-${suffix++}`;
+    }
+    usedIds.add(id);
+
+    const name =
+      sanitizeShortText(item.name, MAX_CUSTOM_SITE_NAME_LENGTH) ||
+      sanitizeShortText(hostname, MAX_CUSTOM_SITE_NAME_LENGTH) ||
+      `站点 ${normalized.length + 1}`;
+
+    const rawAccent = typeof item.accentColor === 'string' ? item.accentColor.trim() : '';
+    const accentColor = HEX_COLOR_RE.test(rawAccent) ? rawAccent : undefined;
+
+    normalized.push(
+      accentColor ? { id, name, url: rawUrl, accentColor } : { id, name, url: rawUrl }
+    );
+  }
+
+  return normalized;
 }
 
 function normalizeAria2List(raw: unknown, fallback: Aria2ServerConfig[]): Aria2ServerConfig[] {
@@ -121,6 +238,23 @@ function normalizeConfig(raw: unknown, base: AppConfig): AppConfig {
       ? raw.adaptiveConcurrency
       : base.adaptiveConcurrency;
 
+  const startupView = isStartupViewMode(raw.startupView) ? raw.startupView : base.startupView;
+  const panOrder = normalizePanOrder(raw.panOrder, base.panOrder);
+  const hiddenPans = normalizeHiddenPans(raw.hiddenPans, base.hiddenPans);
+  const customSites = normalizeCustomSites(raw.customSites, base.customSites);
+  const viewIdleTimeoutMinutes =
+    typeof raw.viewIdleTimeoutMinutes === 'number' && Number.isFinite(raw.viewIdleTimeoutMinutes)
+      ? clamp(Math.round(raw.viewIdleTimeoutMinutes), 0, 60)
+      : base.viewIdleTimeoutMinutes;
+  const hibernateOnTray =
+    typeof raw.hibernateOnTray === 'boolean' ? raw.hibernateOnTray : base.hibernateOnTray;
+  const archiveByPan =
+    typeof raw.archiveByPan === 'boolean' ? raw.archiveByPan : base.archiveByPan;
+  const clipboardWatch =
+    typeof raw.clipboardWatch === 'boolean' ? raw.clipboardWatch : base.clipboardWatch;
+  const notifyOnComplete =
+    typeof raw.notifyOnComplete === 'boolean' ? raw.notifyOnComplete : base.notifyOnComplete;
+
   const rawExternal = isRecord(raw.external) ? raw.external : {};
 
   return {
@@ -134,6 +268,15 @@ function normalizeConfig(raw: unknown, base: AppConfig): AppConfig {
     minimizeToTray,
     autoInterceptScriptDownload,
     adaptiveConcurrency,
+    startupView,
+    panOrder,
+    hiddenPans,
+    customSites,
+    viewIdleTimeoutMinutes,
+    hibernateOnTray,
+    archiveByPan,
+    clipboardWatch,
+    notifyOnComplete,
     external: {
       aria2: normalizeAria2List(rawExternal.aria2, base.external.aria2),
       bitcomet: normalizeBitComet(rawExternal.bitcomet, base.external.bitcomet),
@@ -146,7 +289,7 @@ function normalizeConfig(raw: unknown, base: AppConfig): AppConfig {
 export function createDefaultConfig(defaultDownloadDir: string): AppConfig {
   return {
     downloadDir: defaultDownloadDir,
-    defaultThreads: 8,
+    defaultThreads: 16,
     maxConcurrentTasks: 3,
     speedLimitBps: 0,
     theme: 'light',
@@ -154,6 +297,15 @@ export function createDefaultConfig(defaultDownloadDir: string): AppConfig {
     minimizeToTray: false,
     autoInterceptScriptDownload: true,
     adaptiveConcurrency: true,
+    startupView: 'hub',
+    panOrder: [...ALL_PAN_IDS],
+    hiddenPans: [],
+    customSites: [],
+    viewIdleTimeoutMinutes: 5,
+    hibernateOnTray: true,
+    archiveByPan: false,
+    clipboardWatch: true,
+    notifyOnComplete: true,
     external: {
       aria2: [
         {

@@ -1,6 +1,8 @@
 import { contextBridge, ipcRenderer, type IpcRendererEvent } from 'electron';
 import type { GmXhrEvent, GmXhrRequestPayload } from '../main/pan/gm-xhr';
+import type { LinkRefreshEvent } from '../main/pan/link-refresh';
 import type { DownloadTaskSnapshot, EnqueueDownloadInput, Unsubscribe } from '../shared/types';
+import { LinkRefreshEventBuffer } from './link-refresh-buffer';
 
 interface GmStoreChangePayload {
   key: string;
@@ -25,12 +27,27 @@ interface PanRuntimeBridge {
   enqueueDownload(input: EnqueueDownloadInput): Promise<DownloadTaskSnapshot>;
   cancelDownload(id: string): Promise<boolean>;
   onTaskProgress(taskId: string, cb: (snapshot: DownloadTaskSnapshot) => void): Unsubscribe;
+  onLinkRefresh(taskId: string, cb: (event: LinkRefreshEvent) => void): Unsubscribe;
   notifyScriptReady(): void;
 }
 
-function buildBridge(): PanRuntimeBridge {
+// Registered at preload load time: refresh outcomes can arrive before the page learns its taskId.
+const linkRefreshEvents = new LinkRefreshEventBuffer();
+ipcRenderer.on('gm:link-refresh-event', (_event, event: LinkRefreshEvent) => {
+  if (event && typeof event.taskId === 'string') {
+    linkRefreshEvents.accept(event);
+  }
+});
+
+function buildBridge(initialSnapshot?: Record<string, unknown>): PanRuntimeBridge {
+  let cachedInitialSnapshot = initialSnapshot;
   return {
     getStoreSnapshotSync: (): Record<string, unknown> => {
+      if (cachedInitialSnapshot !== undefined) {
+        const snapshot = cachedInitialSnapshot;
+        cachedInitialSnapshot = undefined;
+        return snapshot;
+      }
       const result = ipcRenderer.sendSync('gm:snapshot') as unknown;
       return result && typeof result === 'object' ? (result as Record<string, unknown>) : {};
     },
@@ -108,6 +125,10 @@ function buildBridge(): PanRuntimeBridge {
         ipcRenderer.removeListener('gm:download-progress', listener);
       };
     },
+    onLinkRefresh: (
+      taskId: string,
+      cb: (event: LinkRefreshEvent) => void
+    ): Unsubscribe => linkRefreshEvents.subscribe(taskId, cb),
     notifyScriptReady: (): void => {
       ipcRenderer.send('gm:script-ready');
     }
@@ -115,19 +136,33 @@ function buildBridge(): PanRuntimeBridge {
 }
 
 // Single-use bootstrap factory: cleared immediately after a valid nonce claim.
-let pendingFactory: (() => PanRuntimeBridge) | null = buildBridge;
+let pendingFactory: ((initialSnapshot?: Record<string, unknown>) => PanRuntimeBridge) | null =
+  buildBridge;
 
 contextBridge.exposeInMainWorld('__LINKSWIFT_BRIDGE_BOOTSTRAP__', {
   claim(nonce: unknown): PanRuntimeBridge | null {
     if (!pendingFactory || typeof nonce !== 'string' || nonce.length < 16) {
       return null;
     }
-    const accepted = Boolean(ipcRenderer.sendSync('gm:claim-nonce', nonce));
+    const rawResult = ipcRenderer.sendSync('gm:claim-nonce', nonce) as unknown;
+    let accepted = false;
+    let initialSnapshot: Record<string, unknown> | undefined;
+    if (rawResult === true) {
+      accepted = true;
+    } else if (rawResult && typeof rawResult === 'object') {
+      const record = rawResult as { accepted?: unknown; snapshot?: unknown };
+      if (record.accepted === true) {
+        accepted = true;
+        if (record.snapshot && typeof record.snapshot === 'object') {
+          initialSnapshot = record.snapshot as Record<string, unknown>;
+        }
+      }
+    }
     if (!accepted) {
       return null;
     }
     const factory = pendingFactory;
     pendingFactory = null;
-    return factory();
+    return factory(initialSnapshot);
   }
 });

@@ -7,7 +7,8 @@ export type PanId =
   | 'mcloud'
   | 'tcloud'
   | 'uc'
-  | 'guangya';
+  | 'guangya'
+  | 'lanzou';
 
 export interface PanMeta {
   id: PanId;
@@ -44,6 +45,12 @@ export interface SegmentProgress {
   state: 'pending' | 'active' | 'done' | 'error';
 }
 
+export interface DownloadSourceRef {
+  panId: PanId;
+  fileId: string;
+  scope: 'drive' | 'share';
+}
+
 export interface DownloadTaskSnapshot {
   id: string;
   url: string;
@@ -54,6 +61,7 @@ export interface DownloadTaskSnapshot {
   headers: Record<string, string>;
   panId?: PanId;
   source?: 'direct' | 'script' | 'browser';
+  sourceRef?: DownloadSourceRef;
   mirrorUrls?: string[];
   liveStreams?: number;
   transferCount?: number;
@@ -73,6 +81,12 @@ export interface DownloadTaskSnapshot {
   createdAt: number;
   updatedAt: number;
   completedAt?: number;
+  /**
+   * Monotonic counter maintained by the worker for explicit user control
+   * operations (retry/resume/pause). Main-process automation uses it to tell an
+   * external click apart from status transitions caused by its own update RPC.
+   */
+  controlEpoch?: number;
 }
 
 export interface EnqueueDownloadInput {
@@ -83,6 +97,7 @@ export interface EnqueueDownloadInput {
   size?: number;
   headers?: Record<string, string>;
   panId?: PanId;
+  sourceRef?: DownloadSourceRef;
   threads?: number;
 }
 
@@ -91,6 +106,8 @@ export interface UpdateTaskUrlInput {
   url: string;
   mirrorUrls?: string[];
   headers?: Record<string, string>;
+  /** Optional worker-side precondition; when it no longer matches, no mutation happens. */
+  expectedStatus?: DownloadStatus;
 }
 
 export interface DownloadTelemetryPayload {
@@ -131,6 +148,61 @@ export interface IdmConfig {
 
 export type ThemeMode = 'light' | 'dark' | 'system';
 
+export type StartupViewMode = 'hub' | 'downloads' | 'last-pan';
+
+export interface CustomSiteEntry {
+  id: string;
+  name: string;
+  url: string;
+  accentColor?: string;
+}
+
+export interface PanRuntimeStats {
+  liveViewCount: number;
+  maxCachedViews: number;
+  livePanIds: PanId[];
+}
+
+export interface PanHibernateResult {
+  evictedCount: number;
+  evictedPanIds: PanId[];
+  liveViewCount: number;
+}
+
+export interface ClipboardLinkEvent {
+  id: string;
+  detected: DetectedLink;
+  rawText: string;
+  capturedAt: number;
+}
+
+export interface ResourceLedgerItem {
+  id: string;
+  title: string;
+  url: string;
+  panId?: PanId;
+  extractCode?: string;
+  localPath?: string;
+  sizeBytes?: number;
+  status?: DownloadStatus | 'saved';
+  pinned: boolean;
+  tags: string[];
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface ResourceLedgerUpsertInput {
+  title?: string;
+  url: string;
+  panId?: PanId;
+  extractCode?: string;
+  localPath?: string;
+  sizeBytes?: number;
+  status?: DownloadStatus | 'saved';
+  pinned?: boolean;
+  tags?: string[];
+}
+
 export interface AppConfig {
   downloadDir: string;
   defaultThreads: number;
@@ -141,6 +213,15 @@ export interface AppConfig {
   minimizeToTray: boolean;
   autoInterceptScriptDownload: boolean;
   adaptiveConcurrency: boolean;
+  startupView: StartupViewMode;
+  panOrder: PanId[];
+  hiddenPans: PanId[];
+  customSites: CustomSiteEntry[];
+  viewIdleTimeoutMinutes: number;
+  hibernateOnTray: boolean;
+  archiveByPan: boolean;
+  clipboardWatch: boolean;
+  notifyOnComplete: boolean;
   external: {
     aria2: Aria2ServerConfig[];
     bitcomet: BitCometConfig;
@@ -166,6 +247,15 @@ export interface AppConfigPatch {
   minimizeToTray?: boolean;
   autoInterceptScriptDownload?: boolean;
   adaptiveConcurrency?: boolean;
+  startupView?: StartupViewMode;
+  panOrder?: PanId[];
+  hiddenPans?: PanId[];
+  customSites?: CustomSiteEntry[];
+  viewIdleTimeoutMinutes?: number;
+  hibernateOnTray?: boolean;
+  archiveByPan?: boolean;
+  clipboardWatch?: boolean;
+  notifyOnComplete?: boolean;
   external?: ExternalConfigPatch;
 }
 
@@ -178,6 +268,7 @@ export interface PanViewState {
   isLoading: boolean;
   loggedIn: boolean;
   scriptReady: boolean;
+  mounted?: boolean;
   menuCommands: Array<{ id: string; title: string }>;
 }
 
@@ -233,6 +324,138 @@ export interface AppVersionInfo {
   nodeVersion: string;
 }
 
+export interface LanzouResolvedFile {
+  id: string;
+  name: string;
+  sizeText?: string;
+  timeText?: string;
+  shareUrl: string;
+  downloadUrl?: string;
+  headers?: Record<string, string>;
+}
+
+export interface LanzouResolveResult {
+  kind: 'file' | 'folder' | 'password_required' | 'browser_required';
+  title: string;
+  shareUrl: string;
+  files: LanzouResolvedFile[];
+  error?: string;
+}
+
+export interface LanzouDirectLinkResult {
+  url: string;
+  filename: string;
+  headers: Record<string, string>;
+}
+
+export type DriverMode = 'native' | 'compat-web';
+
+export type DriverAuthKind = 'oauth' | 'cookie' | 'basic' | 'none';
+
+export interface DriverCapabilities {
+  browse: boolean;
+  search: boolean;
+  directDownload: boolean;
+  shareResolve: boolean;
+  authKind: DriverAuthKind;
+}
+
+export interface DriverSummary {
+  id: string;
+  panId?: PanId;
+  mountId?: string;
+  name: string;
+  mode: DriverMode;
+  capabilities: DriverCapabilities;
+}
+
+export interface DriverAuthStatus {
+  authenticated: boolean;
+  mode: DriverMode;
+  detail?: string;
+}
+
+export interface NativeBreadcrumb {
+  label: string;
+  path: string;
+  dirId?: string;
+}
+
+export interface NativeFileEntry {
+  id: string;
+  name: string;
+  path: string;
+  isDir: boolean;
+  sizeBytes: number;
+  updatedAt: number;
+  mimeType?: string;
+  parentId?: string;
+  panId?: PanId;
+  driverId: string;
+}
+
+export interface NativeListDirOptions {
+  path?: string;
+  dirId?: string;
+  page?: number;
+  pageSize?: number;
+  orderBy?: 'name' | 'time' | 'size';
+  orderDir?: 'asc' | 'desc';
+  query?: string;
+}
+
+export interface NativeListDirResult {
+  driverId: string;
+  path: string;
+  dirId?: string;
+  breadcrumbs: NativeBreadcrumb[];
+  items: NativeFileEntry[];
+  hasMore: boolean;
+  nextPage?: number;
+}
+
+export interface NativeShareResolveResult {
+  driverId: string;
+  kind: 'file' | 'folder' | 'password_required' | 'browser_required';
+  title: string;
+  shareUrl: string;
+  items: NativeFileEntry[];
+  error?: string;
+}
+
+export interface WebDavMountPublic {
+  id: string;
+  name: string;
+  baseUrl: string;
+  username: string;
+  hasPassword: boolean;
+  rootPath: string;
+  accentColor?: string;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface WebDavMountInput {
+  id?: string;
+  name: string;
+  baseUrl: string;
+  username?: string;
+  password?: string;
+  keepExistingPassword?: boolean;
+  rootPath?: string;
+  accentColor?: string;
+}
+
+export interface WebDavTestResult {
+  ok: boolean;
+  message: string;
+}
+
+export interface NativeDownloadBatchResult {
+  enqueued: number;
+  failed: Array<{ name: string; error: string }>;
+}
+
 export interface DesktopApi {
   app: {
     getConfig(): Promise<AppConfig>;
@@ -254,7 +477,11 @@ export interface DesktopApi {
     setVisible(visible: boolean): Promise<void>;
     triggerMenu(panId: PanId, commandId: string): Promise<void>;
     getStates(): Promise<PanViewState[]>;
-    openShare(panId: PanId, url: string): Promise<PanViewState>;
+    openShare(panId: PanId, url: string, extractCode?: string): Promise<PanViewState>;
+    hibernateIdle(): Promise<PanHibernateResult>;
+    getRuntimeStats(): Promise<PanRuntimeStats>;
+    resolveLanzou(url: string, password?: string): Promise<LanzouResolveResult>;
+    resolveLanzouFile(shareUrl: string, password?: string): Promise<LanzouDirectLinkResult>;
   };
   download: {
     enqueue(input: EnqueueDownloadInput): Promise<DownloadTaskSnapshot>;
@@ -266,6 +493,19 @@ export interface DesktopApi {
     remove(id: string, deleteFile?: boolean): Promise<boolean>;
     list(): Promise<DownloadTaskSnapshot[]>;
     clearCompleted(): Promise<number>;
+    pauseAll(): Promise<number>;
+    resumeAll(): Promise<number>;
+  };
+  clipboard: {
+    checkNow(): Promise<ClipboardLinkEvent | null>;
+    dismiss(rawText?: string, muteMs?: number): Promise<void>;
+  };
+  ledger: {
+    list(): Promise<ResourceLedgerItem[]>;
+    upsert(input: ResourceLedgerUpsertInput): Promise<ResourceLedgerItem | null>;
+    togglePin(id: string): Promise<ResourceLedgerItem | null>;
+    remove(id: string): Promise<boolean>;
+    clearUnpinned(): Promise<number>;
   };
   external: {
     push(req: ExternalPushRequest): Promise<ExternalPushResult>;
@@ -280,8 +520,32 @@ export interface DesktopApi {
       headers?: Record<string, string>
     ): Promise<string>;
   };
+  driver: {
+    listDrivers(): Promise<DriverSummary[]>;
+    getAuthStatus(driverId: string): Promise<DriverAuthStatus>;
+    authenticate(panId: PanId, force?: boolean): Promise<DriverAuthStatus>;
+    logout(driverId: string): Promise<boolean>;
+    listDir(driverId: string, options?: NativeListDirOptions): Promise<NativeListDirResult>;
+    resolveShare(
+      driverId: string,
+      url: string,
+      password?: string
+    ): Promise<NativeShareResolveResult>;
+    downloadEntries(
+      driverId: string,
+      entries: NativeFileEntry[]
+    ): Promise<NativeDownloadBatchResult>;
+  };
+  webdav: {
+    listMounts(): Promise<WebDavMountPublic[]>;
+    upsertMount(input: WebDavMountInput): Promise<WebDavMountPublic>;
+    removeMount(id: string): Promise<boolean>;
+    testMount(input: WebDavMountInput): Promise<WebDavTestResult>;
+  };
   onTelemetry(cb: (payload: DownloadTelemetryPayload) => void): Unsubscribe;
   onPanStateChanged(cb: (state: PanViewState) => void): Unsubscribe;
   onToast(cb: (toast: ToastMessage) => void): Unsubscribe;
   onOpenCommandPalette(cb: () => void): Unsubscribe;
+  onClipboardLink(cb: (event: ClipboardLinkEvent) => void): Unsubscribe;
+  onConfigChanged(cb: (config: AppConfig) => void): Unsubscribe;
 }

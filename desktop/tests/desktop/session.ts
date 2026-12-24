@@ -80,12 +80,53 @@ async function run(): Promise<{ workerPid: number }> {
   // Cloud sessions and external tools stay disabled for offline acceptance.
   ipc = registerIpcHandlers({
     mainWindow, configStore, gmStore, downloadManager,
+    resourceLedgerStore: {
+      list: () => [],
+      upsert: async () => null,
+      togglePin: async () => null,
+      remove: async () => false,
+      clearUnpinned: async () => 0,
+      flush: async () => {}
+    } as unknown as RegisterIpcDeps['resourceLedgerStore'],
+    clipboardWatcher: {
+      ignoreText: () => {},
+      setEnabled: () => {},
+      pauseFor: () => {},
+      checkNow: () => null,
+      dispose: () => {}
+    } as unknown as RegisterIpcDeps['clipboardWatcher'],
     viewManager: {
       getStates: () => [], switchPan: () => null, setBounds: () => {}, setVisible: () => {},
+      setIdleTimeoutMinutes: () => {},
+      restoreActiveIfNeeded: () => null,
+      hibernateAll: () => ({ evictedCount: 0, evictedPanIds: [], liveViewCount: 0 }),
+      getRuntimeStats: () => ({ liveViewCount: 0, maxCachedViews: 3, livePanIds: [] }),
       isAuthorizedPanSender: () => false
     } as unknown as RegisterIpcDeps['viewManager'],
     externalPusher: {} as RegisterIpcDeps['externalPusher'],
     gmXhrService: {} as RegisterIpcDeps['gmXhrService'],
+    driverRegistry: {
+      listSummaries: () => [],
+      get: () => undefined,
+      has: () => false,
+      register: () => {},
+      unregister: () => false,
+      getModeForPan: () => 'compat-web'
+    } as unknown as RegisterIpcDeps['driverRegistry'],
+    webdavMountStore: {
+      listPublic: () => [],
+      getPublic: () => undefined,
+      getCredentials: () => undefined,
+      upsert: async () => {
+        throw new Error('WebDAV disabled in offline acceptance');
+      },
+      remove: async () => false,
+      flush: async () => {}
+    } as unknown as RegisterIpcDeps['webdavMountStore'],
+    authWindowManager: {
+      authenticate: async () => ({ authenticated: false, mode: 'native', detail: 'offline' }),
+      dispose: () => {}
+    } as unknown as RegisterIpcDeps['authWindowManager'],
     sendToast: toast => mainWindow.webContents.send('app:toast', toast)
   });
   let workerPid: number | null = null;
@@ -202,7 +243,7 @@ async function checkLayout(
     for (const mode of ['standard','compact']) {
       await run("document.querySelector('[data-density-option=" + mode + "]').click()");
       const deadline = Date.now() + 5000;
-      while (!await run("document.querySelector('.downloads').dataset.density === '" + mode + "' && document.querySelectorAll('.task-card').length === 1000")) {
+      while (!await run("document.querySelector('.downloads')?.dataset.density === '" + mode + "' && document.querySelector('.task-list')?.dataset.totalCount === '1000' && document.querySelectorAll('.task-card').length > 0 && document.querySelectorAll('.task-card').length < 80")) {
         assert(Date.now() < deadline, 'density or task hydration timeout');
         await new Promise(r => setTimeout(r, 40));
       }
@@ -330,7 +371,19 @@ async function measureList() {
     await frame();
     await frame();
     durations.push(performance.now()-start);
-    if (document.querySelectorAll('.task-line').length !== (i % 2 ? 1000 : 1)) throw Error('Search lost tasks');
+    if (i % 2) {
+      if (
+        document.querySelector<HTMLElement>('.task-list')?.dataset.totalCount !== '1000' ||
+        document.querySelectorAll('.task-line').length >= 80
+      ) {
+        throw Error('Virtualized clear search failed');
+      }
+    } else if (
+      document.querySelector<HTMLElement>('.task-list')?.dataset.totalCount !== '1' ||
+      document.querySelectorAll('.task-line').length !== 1
+    ) {
+      throw Error('Search lost tasks');
+    }
   }
   const frames = [];
   let last = await frame();

@@ -23,7 +23,7 @@ export function PanViewport({
 }: PanViewportProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const lastBoundsRef = useRef<PanBounds | null>(null);
-  const debounceTimerRef = useRef<number | null>(null);
+  const rafScheduleRef = useRef<number | null>(null);
   const onBoundsChangeRef = useRef(onBoundsChange);
   onBoundsChangeRef.current = onBoundsChange;
 
@@ -59,13 +59,11 @@ export function PanViewport({
     };
 
     const scheduleBounds = () => {
-      if (debounceTimerRef.current !== null) {
-        window.clearTimeout(debounceTimerRef.current);
-      }
-      debounceTimerRef.current = window.setTimeout(() => {
-        debounceTimerRef.current = null;
+      if (rafScheduleRef.current !== null) return;
+      rafScheduleRef.current = window.requestAnimationFrame(() => {
+        rafScheduleRef.current = null;
         flushBounds();
-      }, 32);
+      });
     };
 
     // Synchronous first sync prevents stale first-frame bounds flash, with rAF secondary fallback
@@ -78,9 +76,9 @@ export function PanViewport({
 
     return () => {
       window.cancelAnimationFrame(rafId);
-      if (debounceTimerRef.current !== null) {
-        window.clearTimeout(debounceTimerRef.current);
-        debounceTimerRef.current = null;
+      if (rafScheduleRef.current !== null) {
+        window.cancelAnimationFrame(rafScheduleRef.current);
+        rafScheduleRef.current = null;
       }
       observer.disconnect();
       window.removeEventListener('resize', scheduleBounds);
@@ -128,7 +126,7 @@ export function PanViewport({
           <>
             <div className="pan-placeholder-title">{panMeta.name} 工作区</div>
             <div className="pan-placeholder-sub">
-              按 Ctrl+K 可快速粘贴 9 大网盘分享链接或 HTTP/HTTPS 直链。
+              按 <kbd className="kbd">Ctrl K</kbd> 可快速粘贴 10 大网盘分享链接或 HTTP/HTTPS 直链。
             </div>
           </>
         )}

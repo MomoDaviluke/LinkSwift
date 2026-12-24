@@ -1,12 +1,21 @@
 import { useEffect, useRef, useState } from 'react';
 import {
+  ArrowDown,
+  ArrowUp,
   CheckCircle2,
+  Eye,
+  EyeOff,
   FolderOpen,
   Gauge,
+  HardDrive,
   Info,
+  Layers,
+  MemoryStick,
   Monitor,
   Moon,
+  Pencil,
   Plus,
+  RotateCcw,
   Save,
   Send,
   Sliders,
@@ -17,6 +26,7 @@ import {
   XCircle
 } from 'lucide-react';
 import { clamp, MAX_DOWNLOAD_THREADS } from '../../shared/format';
+import { getPanMeta } from '../../shared/pans';
 import type {
   AbdmConfig,
   AppConfig,
@@ -24,22 +34,47 @@ import type {
   AppVersionInfo,
   Aria2ServerConfig,
   BitCometConfig,
+  CustomSiteEntry,
   ExternalPushTarget,
   ExternalTestResult,
   IdmConfig,
-  ThemeMode
+  PanId,
+  PanRuntimeStats,
+  StartupViewMode,
+  ThemeMode,
+  WebDavMountPublic
 } from '../../shared/types';
+import {
+  getDefaultPanOrder,
+  MAX_CUSTOM_SITES,
+  movePanInOrder,
+  normalizePanOrder,
+  togglePanHidden,
+  validateCustomSiteDraft
+} from '../hubHelpers';
 
 export interface SettingsViewProps {
   config: AppConfig | null;
+  runtimeStats?: PanRuntimeStats;
+  webdavMounts?: WebDavMountPublic[];
+  onAddWebDavMount?: () => void;
+  onEditWebDavMount?: (mount: WebDavMountPublic) => void;
+  onRemoveWebDavMount?: (id: string) => Promise<boolean>;
   onUpdateConfig: (patch: AppConfigPatch, silent?: boolean) => Promise<AppConfig | null>;
   onSelectDirectory: (defaultPath?: string) => Promise<string | null>;
   onOpenPath: (targetPath: string) => void;
+  onHibernateIdle?: () => void;
   onTestExternal: (
     target: ExternalPushTarget,
     override?: Partial<AppConfig['external']>
   ) => Promise<ExternalTestResult>;
 }
+
+const DEFAULT_RUNTIME_STATS: PanRuntimeStats = {
+  liveViewCount: 0,
+  maxCachedViews: 3,
+  livePanIds: []
+};
 
 type ExternalTab = 'aria2' | 'abdm' | 'bitcomet' | 'idm';
 
@@ -58,13 +93,33 @@ function createAria2Node(index: number): Aria2ServerConfig {
 
 export function SettingsView({
   config,
+  runtimeStats = DEFAULT_RUNTIME_STATS,
+  webdavMounts = [],
+  onAddWebDavMount,
+  onEditWebDavMount,
+  onRemoveWebDavMount,
   onUpdateConfig,
   onSelectDirectory,
   onOpenPath,
+  onHibernateIdle,
   onTestExternal
 }: SettingsViewProps) {
   const [extTab, setExtTab] = useState<ExternalTab>('aria2');
   const [versionInfo, setVersionInfo] = useState<AppVersionInfo | null>(null);
+  const [newSiteName, setNewSiteName] = useState('');
+  const [newSiteUrl, setNewSiteUrl] = useState('');
+  const [newSiteError, setNewSiteError] = useState<string | null>(null);
+  const [addingSite, setAddingSite] = useState(false);
+
+  const panOrderRef = useRef<PanId[]>(getDefaultPanOrder());
+  const hiddenPansRef = useRef<PanId[]>([]);
+  const customSitesRef = useRef<CustomSiteEntry[]>([]);
+  const pendingPanOrderRef = useRef(0);
+  const pendingHiddenPansRef = useRef(0);
+  const pendingCustomSitesRef = useRef(0);
+  const addingSiteRef = useRef(false);
+  const configRef = useRef<AppConfig | null>(config);
+  configRef.current = config;
 
   const [speedLimitMb, setSpeedLimitMb] = useState<string>('0');
   const [aria2Draft, setAria2Draft] = useState<Aria2ServerConfig[]>([]);
@@ -113,6 +168,17 @@ export function SettingsView({
     }
     if (!dirtyRef.current.idm) {
       setIdmDraft({ ...config.external.idm });
+    }
+    if (pendingPanOrderRef.current === 0) {
+      panOrderRef.current = normalizePanOrder(config.panOrder);
+    }
+    if (pendingHiddenPansRef.current === 0) {
+      hiddenPansRef.current = Array.isArray(config.hiddenPans) ? [...config.hiddenPans] : [];
+    }
+    if (pendingCustomSitesRef.current === 0) {
+      customSitesRef.current = Array.isArray(config.customSites)
+        ? config.customSites.map((s) => ({ ...s }))
+        : [];
     }
   }, [config]);
 
@@ -291,6 +357,183 @@ export function SettingsView({
     { mode: 'system', label: '跟随系统', icon: Monitor }
   ];
 
+  const startupOptions: ReadonlyArray<{ mode: StartupViewMode; label: string }> = [
+    { mode: 'hub', label: '聚合台' },
+    { mode: 'downloads', label: '下载中心' },
+    { mode: 'last-pan', label: '上次网盘' }
+  ];
+
+  const idleTimeoutOptions = [0, 3, 5, 10, 15];
+  const currentIdleTimeout = config.viewIdleTimeoutMinutes ?? 5;
+  const hasCustomIdleTimeout = !idleTimeoutOptions.includes(currentIdleTimeout);
+
+  const orderedPanIds = normalizePanOrder(config.panOrder);
+  const hiddenPanSet = new Set<PanId>(config.hiddenPans ?? []);
+  const customSites = config.customSites ?? [];
+
+  const handleMovePan = async (panId: PanId, direction: 'up' | 'down') => {
+    const nextOrder = movePanInOrder(panOrderRef.current, panId, direction);
+    panOrderRef.current = nextOrder;
+    pendingPanOrderRef.current += 1;
+    let saved: AppConfig | null = null;
+    try {
+      saved = await onUpdateConfig({ panOrder: nextOrder }, true);
+    } finally {
+      pendingPanOrderRef.current = Math.max(0, pendingPanOrderRef.current - 1);
+      if (pendingPanOrderRef.current === 0) {
+        if (saved) {
+          panOrderRef.current = normalizePanOrder(saved.panOrder);
+        } else if (configRef.current) {
+          panOrderRef.current = normalizePanOrder(configRef.current.panOrder);
+        }
+      }
+    }
+  };
+
+  const handleTogglePanHidden = async (panId: PanId) => {
+    const nextHidden = togglePanHidden(hiddenPansRef.current, panId);
+    hiddenPansRef.current = nextHidden;
+    pendingHiddenPansRef.current += 1;
+    let saved: AppConfig | null = null;
+    try {
+      saved = await onUpdateConfig({ hiddenPans: nextHidden }, true);
+    } finally {
+      pendingHiddenPansRef.current = Math.max(0, pendingHiddenPansRef.current - 1);
+      if (pendingHiddenPansRef.current === 0) {
+        if (saved) {
+          hiddenPansRef.current = Array.isArray(saved.hiddenPans) ? [...saved.hiddenPans] : [];
+        } else if (configRef.current) {
+          hiddenPansRef.current = Array.isArray(configRef.current.hiddenPans)
+            ? [...configRef.current.hiddenPans]
+            : [];
+        }
+      }
+    }
+  };
+
+  const handleResetPanLayout = async () => {
+    const defaultOrder = getDefaultPanOrder();
+    panOrderRef.current = defaultOrder;
+    hiddenPansRef.current = [];
+    pendingPanOrderRef.current += 1;
+    pendingHiddenPansRef.current += 1;
+    let saved: AppConfig | null = null;
+    try {
+      saved = await onUpdateConfig(
+        { panOrder: defaultOrder, hiddenPans: [] },
+        false
+      );
+    } finally {
+      pendingPanOrderRef.current = Math.max(0, pendingPanOrderRef.current - 1);
+      pendingHiddenPansRef.current = Math.max(0, pendingHiddenPansRef.current - 1);
+      if (pendingPanOrderRef.current === 0) {
+        if (saved) {
+          panOrderRef.current = normalizePanOrder(saved.panOrder);
+        } else if (configRef.current) {
+          panOrderRef.current = normalizePanOrder(configRef.current.panOrder);
+        }
+      }
+      if (pendingHiddenPansRef.current === 0) {
+        if (saved) {
+          hiddenPansRef.current = Array.isArray(saved.hiddenPans) ? [...saved.hiddenPans] : [];
+        } else if (configRef.current) {
+          hiddenPansRef.current = Array.isArray(configRef.current.hiddenPans)
+            ? [...configRef.current.hiddenPans]
+            : [];
+        }
+      }
+    }
+  };
+
+  const normalizeSiteUrlKey = (rawUrl: string): string => {
+    try {
+      return new URL(rawUrl.trim()).href;
+    } catch {
+      return rawUrl.trim().toLowerCase();
+    }
+  };
+
+  const handleAddCustomSite = async () => {
+    if (addingSiteRef.current) return;
+    const currentSites = customSitesRef.current;
+    if (currentSites.length >= MAX_CUSTOM_SITES) {
+      setNewSiteError(`最多添加 ${MAX_CUSTOM_SITES} 个自定义站点`);
+      return;
+    }
+    const validation = validateCustomSiteDraft(newSiteName, newSiteUrl);
+    if (!validation.ok) {
+      setNewSiteError(validation.error);
+      return;
+    }
+    const targetKey = normalizeSiteUrlKey(validation.url);
+    if (currentSites.some((site) => normalizeSiteUrlKey(site.url) === targetKey)) {
+      setNewSiteError('该站点地址已存在，请勿重复添加');
+      return;
+    }
+
+    const existingIds = new Set(currentSites.map((s) => s.id));
+    let nextId = `site-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+    let suffix = 2;
+    while (existingIds.has(nextId)) {
+      nextId = `site-${Date.now()}-${suffix++}`;
+    }
+
+    const entry: CustomSiteEntry = {
+      id: nextId,
+      name: validation.name,
+      url: validation.url
+    };
+    const nextSites = [...currentSites, entry];
+    customSitesRef.current = nextSites;
+    pendingCustomSitesRef.current += 1;
+    addingSiteRef.current = true;
+    setAddingSite(true);
+    setNewSiteError(null);
+    let saved: AppConfig | null = null;
+    try {
+      saved = await onUpdateConfig({ customSites: nextSites });
+      if (saved) {
+        setNewSiteName('');
+        setNewSiteUrl('');
+      }
+    } finally {
+      addingSiteRef.current = false;
+      setAddingSite(false);
+      pendingCustomSitesRef.current = Math.max(0, pendingCustomSitesRef.current - 1);
+      if (pendingCustomSitesRef.current === 0) {
+        if (saved) {
+          customSitesRef.current = saved.customSites.map((s) => ({ ...s }));
+        } else if (configRef.current) {
+          customSitesRef.current = Array.isArray(configRef.current.customSites)
+            ? configRef.current.customSites.map((s) => ({ ...s }))
+            : [];
+        }
+      }
+    }
+  };
+
+  const handleRemoveCustomSite = async (id: string) => {
+    setNewSiteError(null);
+    const nextSites = customSitesRef.current.filter((s) => s.id !== id);
+    customSitesRef.current = nextSites;
+    pendingCustomSitesRef.current += 1;
+    let saved: AppConfig | null = null;
+    try {
+      saved = await onUpdateConfig({ customSites: nextSites });
+    } finally {
+      pendingCustomSitesRef.current = Math.max(0, pendingCustomSitesRef.current - 1);
+      if (pendingCustomSitesRef.current === 0) {
+        if (saved) {
+          customSitesRef.current = saved.customSites.map((s) => ({ ...s }));
+        } else if (configRef.current) {
+          customSitesRef.current = Array.isArray(configRef.current.customSites)
+            ? configRef.current.customSites.map((s) => ({ ...s }))
+            : [];
+        }
+      }
+    }
+  };
+
   const renderTestResult = (key: string) => {
     const res = testResults[key];
     if (!res) return null;
@@ -389,7 +632,385 @@ export function SettingsView({
           </div>
         </section>
 
-        {/* Card 2: Built-in Multi-thread Download Engine */}
+        {/* Card 2: Aggregation Hub & Low-Footprint */}
+        <section className="settings-card">
+          <div className="settings-card-head">
+            <div>
+              <div className="settings-card-title">
+                <Layers size={16} strokeWidth={2.1} />
+                <span>聚合与低占用</span>
+              </div>
+              <div className="settings-card-desc">
+                控制默认启动页、后台网盘休眠策略、剪贴板智能识别、网盘排序显隐及自定义站点
+              </div>
+            </div>
+          </div>
+
+          <div className="setting-row">
+            <div className="setting-info">
+              <div className="setting-label">默认启动页</div>
+              <div className="setting-help">选择「聚合台」可实现零网盘网页冷启动，大幅降低初始内存占用</div>
+            </div>
+            <div className="setting-control">
+              <div className="segmented" role="radiogroup" aria-label="默认启动页">
+                {startupOptions.map((opt) => (
+                  <button
+                    key={opt.mode}
+                    type="button"
+                    role="radio"
+                    aria-checked={config.startupView === opt.mode}
+                    className={config.startupView === opt.mode ? 'active' : undefined}
+                    onClick={() => void onUpdateConfig({ startupView: opt.mode }, true)}
+                  >
+                    <span>{opt.label}</span>
+                  </button>
+                ))}
+              </div>
+            </div>
+          </div>
+
+          <div className="setting-row">
+            <div className="setting-info">
+              <div className="setting-label">后台网盘闲置休眠</div>
+              <div className="setting-help">
+                超过设定时长未访问的后台网盘页将自动回收释放内存，保留登录态与页面地址
+              </div>
+            </div>
+            <div className="setting-control">
+              <select
+                className="settings-select"
+                aria-label="后台网盘闲置休眠时长"
+                value={String(currentIdleTimeout)}
+                onChange={(e) =>
+                  void onUpdateConfig(
+                    { viewIdleTimeoutMinutes: Number(e.target.value) },
+                    true
+                  )
+                }
+              >
+                <option value="0">关闭自动休眠</option>
+                <option value="3">3 分钟</option>
+                <option value="5">5 分钟</option>
+                <option value="10">10 分钟</option>
+                <option value="15">15 分钟</option>
+                {hasCustomIdleTimeout && (
+                  <option value={String(currentIdleTimeout)}>
+                    {currentIdleTimeout} 分钟（自定义）
+                  </option>
+                )}
+              </select>
+              <button
+                type="button"
+                className="btn-soft"
+                onClick={onHibernateIdle}
+                disabled={!onHibernateIdle || runtimeStats.liveViewCount === 0}
+                title="立即释放闲置网盘页内存"
+              >
+                <MemoryStick size={13} />
+                <span>释放 ({runtimeStats.liveViewCount}/{runtimeStats.maxCachedViews})</span>
+              </button>
+            </div>
+          </div>
+
+          <div className="setting-row">
+            <div className="setting-info">
+              <div className="setting-label">缩到托盘自动休眠网盘</div>
+              <div className="setting-help">隐藏到系统托盘时释放所有网盘页面内存，不影响后台下载引擎运行</div>
+            </div>
+            <div className="setting-control">
+              <button
+                type="button"
+                role="switch"
+                aria-label="缩到托盘自动休眠网盘"
+                aria-checked={config.hibernateOnTray}
+                className={`switch${config.hibernateOnTray ? ' on' : ''}`}
+                onClick={() => void onUpdateConfig({ hibernateOnTray: !config.hibernateOnTray }, true)}
+              >
+                <span className="switch-thumb" />
+              </button>
+            </div>
+          </div>
+
+          <div className="setting-row">
+            <div className="setting-info">
+              <div className="setting-label">剪贴板链接智能识别</div>
+              <div className="setting-help">后台轻量识别 10 大网盘分享口令与 HTTP(S) 直链，浮条不抢占焦点</div>
+            </div>
+            <div className="setting-control">
+              <button
+                type="button"
+                role="switch"
+                aria-label="剪贴板链接智能识别"
+                aria-checked={config.clipboardWatch}
+                className={`switch${config.clipboardWatch ? ' on' : ''}`}
+                onClick={() => void onUpdateConfig({ clipboardWatch: !config.clipboardWatch }, true)}
+              >
+                <span className="switch-thumb" />
+              </button>
+            </div>
+          </div>
+
+          <div className="setting-row">
+            <div className="setting-info">
+              <div className="setting-label">按网盘自动分类归档下载目录</div>
+              <div className="setting-help">开启后，默认下载目录内将按网盘短名（如「百度网盘」或「直链下载」）自动创建子文件夹</div>
+            </div>
+            <div className="setting-control">
+              <button
+                type="button"
+                role="switch"
+                aria-label="按网盘自动分类归档下载目录"
+                aria-checked={config.archiveByPan}
+                className={`switch${config.archiveByPan ? ' on' : ''}`}
+                onClick={() => void onUpdateConfig({ archiveByPan: !config.archiveByPan }, true)}
+              >
+                <span className="switch-thumb" />
+              </button>
+            </div>
+          </div>
+
+          <div className="setting-row">
+            <div className="setting-info">
+              <div className="setting-label">下载完成系统通知</div>
+              <div className="setting-help">任务完成或直链失效需要续链时发送系统通知，点击通知可快速聚焦窗口</div>
+            </div>
+            <div className="setting-control">
+              <button
+                type="button"
+                role="switch"
+                aria-label="下载完成系统通知"
+                aria-checked={config.notifyOnComplete}
+                className={`switch${config.notifyOnComplete ? ' on' : ''}`}
+                onClick={() => void onUpdateConfig({ notifyOnComplete: !config.notifyOnComplete }, true)}
+              >
+                <span className="switch-thumb" />
+              </button>
+            </div>
+          </div>
+
+          {/* Pan visibility & ordering */}
+          <div className="settings-subcard">
+            <div className="toolbar-row">
+              <div>
+                <div className="setting-label">网盘显示与排序</div>
+                <div className="setting-help">隐藏的网盘会收纳进侧边栏「更多网盘」折叠菜单，不占用常用区域</div>
+              </div>
+              <button type="button" className="btn-xs" onClick={() => void handleResetPanLayout()}>
+                <RotateCcw size={12} />
+                <span>恢复默认</span>
+              </button>
+            </div>
+
+            <div className="settings-pan-order">
+              {orderedPanIds.map((panId, idx) => {
+                const pan = getPanMeta(panId);
+                const isHidden = hiddenPanSet.has(panId);
+                return (
+                  <div
+                    key={panId}
+                    className={`settings-pan-row${isHidden ? ' is-hidden' : ''}`}
+                  >
+                    <span
+                      className="d-badge"
+                      style={{
+                        backgroundColor: `${pan.accentColor}1c`,
+                        color: pan.accentColor
+                      }}
+                    >
+                      <b>{pan.shortName.slice(0, 1)}</b>
+                    </span>
+                    <span className="settings-pan-name">{pan.name}</span>
+                    {isHidden && <span className="settings-pan-tag">已隐藏</span>}
+                    <div className="settings-pan-actions">
+                      <button
+                        type="button"
+                        className="icon-btn compact-xs"
+                        disabled={idx === 0}
+                        onClick={() => void handleMovePan(panId, 'up')}
+                        title="上移"
+                        aria-label={`上移 ${pan.name}`}
+                      >
+                        <ArrowUp size={12} />
+                      </button>
+                      <button
+                        type="button"
+                        className="icon-btn compact-xs"
+                        disabled={idx === orderedPanIds.length - 1}
+                        onClick={() => void handleMovePan(panId, 'down')}
+                        title="下移"
+                        aria-label={`下移 ${pan.name}`}
+                      >
+                        <ArrowDown size={12} />
+                      </button>
+                      <button
+                        type="button"
+                        className={`btn-xs${isHidden ? '' : ' accent'}`}
+                        onClick={() => void handleTogglePanHidden(panId)}
+                        title={isHidden ? '在常用列表显示' : '收纳至更多网盘'}
+                      >
+                        {isHidden ? <EyeOff size={12} /> : <Eye size={12} />}
+                        <span>{isHidden ? '已隐藏' : '显示'}</span>
+                      </button>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+
+          {/* WebDAV / AList Native Mounts */}
+          <div className="settings-subcard">
+            <div className="toolbar-row">
+              <div>
+                <div className="setting-label">WebDAV / AList 原生挂载</div>
+                <div className="setting-help">
+                  将 OpenList / AList / NAS 直接挂载为原生文件台，密码仅在主进程加密保存（{webdavMounts.length}/16）
+                </div>
+              </div>
+              {onAddWebDavMount && (
+                <button
+                  type="button"
+                  className="btn-xs accent"
+                  disabled={webdavMounts.length >= 16}
+                  onClick={onAddWebDavMount}
+                >
+                  <Plus size={12} />
+                  <span>添加挂载</span>
+                </button>
+              )}
+            </div>
+
+            {webdavMounts.length === 0 ? (
+              <div className="settings-empty-note">
+                尚未添加原生 WebDAV 挂载点。点击右上角「添加挂载」即可连接 OpenList / AList 或群晖/威联通 NAS。
+              </div>
+            ) : (
+              <div className="settings-custom-sites">
+                {webdavMounts.map((mount) => (
+                  <div key={mount.id} className="settings-site-row">
+                    <div className="settings-site-meta">
+                      <HardDrive size={13.5} className="settings-site-icon" aria-hidden="true" />
+                      <span className="settings-pan-name">{mount.name}</span>
+                      <span className="settings-site-url" title={`${mount.baseUrl}${mount.rootPath}`}>
+                        {mount.baseUrl}
+                        {mount.rootPath !== '/' ? mount.rootPath : ''}
+                      </span>
+                    </div>
+                    <div className="settings-pan-actions">
+                      {onEditWebDavMount && (
+                        <button
+                          type="button"
+                          className="btn-xs"
+                          onClick={() => onEditWebDavMount(mount)}
+                          aria-label={`编辑挂载 ${mount.name}`}
+                        >
+                          <Pencil size={11.5} />
+                          <span>编辑</span>
+                        </button>
+                      )}
+                      {onRemoveWebDavMount && (
+                        <button
+                          type="button"
+                          className="btn-xs danger"
+                          onClick={() => void onRemoveWebDavMount(mount.id)}
+                          aria-label={`删除挂载 ${mount.name}`}
+                        >
+                          <Trash2 size={11.5} />
+                          <span>删除</span>
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+
+          {/* Custom Sites */}
+          <div className="settings-subcard">
+            <div className="toolbar-row">
+              <div>
+                <div className="setting-label">自定义站点（AList / WebDAV / NAS）</div>
+                <div className="setting-help">
+                  添加到聚合台与侧边栏的快捷入口，仅支持 http:// 或 https:// 地址（{customSites.length}/{MAX_CUSTOM_SITES}）
+                </div>
+              </div>
+            </div>
+
+            <div className="settings-site-form">
+              <input
+                type="text"
+                className="text-input"
+                value={newSiteName}
+                onChange={(e) => {
+                  setNewSiteName(e.target.value);
+                  if (newSiteError) setNewSiteError(null);
+                }}
+                placeholder="名称（如：家庭 AList）"
+                aria-label="自定义站点名称"
+              />
+              <input
+                type="text"
+                className="text-input mono"
+                value={newSiteUrl}
+                onChange={(e) => {
+                  setNewSiteUrl(e.target.value);
+                  if (newSiteError) setNewSiteError(null);
+                }}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter') {
+                    e.preventDefault();
+                    void handleAddCustomSite();
+                  }
+                }}
+                placeholder="https://alist.example.com"
+                aria-label="自定义站点地址"
+              />
+              <button
+                type="button"
+                className="btn-cta"
+                disabled={addingSite || customSites.length >= MAX_CUSTOM_SITES}
+                onClick={() => void handleAddCustomSite()}
+              >
+                <Plus size={13} />
+                <span>{addingSite ? '添加中…' : '添加'}</span>
+              </button>
+            </div>
+
+            {newSiteError && (
+              <div className="test-result fail">
+                <XCircle size={13} />
+                <span>{newSiteError}</span>
+              </div>
+            )}
+
+            {customSites.length > 0 && (
+              <div className="settings-custom-sites">
+                {customSites.map((site) => (
+                  <div key={site.id} className="settings-site-row">
+                    <div className="settings-site-meta">
+                      <span className="settings-pan-name">{site.name}</span>
+                      <span className="settings-site-url" title={site.url}>
+                        {site.url}
+                      </span>
+                    </div>
+                    <button
+                      type="button"
+                      className="btn-xs danger"
+                      onClick={() => void handleRemoveCustomSite(site.id)}
+                      aria-label={`删除站点 ${site.name}`}
+                    >
+                      <Trash2 size={11.5} />
+                      <span>删除</span>
+                    </button>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        </section>
+
+        {/* Card 3: Built-in Multi-thread Download Engine */}
         <section className="settings-card">
           <div className="settings-card-head">
             <div>
@@ -411,7 +1032,25 @@ export function SettingsView({
               </div>
             </div>
             <div className="setting-control">
-              <div className="range-wrap">
+              <div className="range-wrap range-wrap-presets">
+                <div className="preset-group" role="group" aria-label="线程预设">
+                  {(
+                    [
+                      { value: 16, label: '16 均衡' },
+                      { value: 32, label: '32 高速' },
+                      { value: 48, label: '48 千兆' }
+                    ] as const
+                  ).map((preset) => (
+                    <button
+                      key={preset.value}
+                      type="button"
+                      className={`preset-pill${config.defaultThreads === preset.value ? ' active' : ''}`}
+                      onClick={() => void onUpdateConfig({ defaultThreads: preset.value }, true)}
+                    >
+                      {preset.label}
+                    </button>
+                  ))}
+                </div>
                 <input
                   type="range"
                   min={1}
@@ -722,7 +1361,7 @@ export function SettingsView({
                     placeholder="如启用鉴权请填写"
                   />
                 </div>
-                <div className="field-group" style={{ gridColumn: '1 / -1' }}>
+                <div className="field-group field-span-full">
                   <label className="field-label">保存目录（可选）</label>
                   <input
                     type="text"
@@ -920,7 +1559,7 @@ export function SettingsView({
                 <span>关于 LinkSwift Desktop</span>
               </div>
               <div className="settings-card-desc">
-                9 大网盘直链高速下载桌面端 · 内置隔离网盘会话与多线程分片下载引擎
+                10 大网盘直链高速下载桌面端 · 内置隔离网盘会话与多线程分片下载引擎
               </div>
             </div>
           </div>
@@ -928,7 +1567,7 @@ export function SettingsView({
           <div className="about-grid">
             <div className="about-item">
               <span className="about-k">应用版本</span>
-              <span className="about-v">v{versionInfo?.appVersion ?? '1.0.0'}</span>
+              <span className="about-v">v{versionInfo?.appVersion ?? '2.0.0'}</span>
             </div>
             <div className="about-item">
               <span className="about-k">原版 LinkSwift 脚本</span>
@@ -947,7 +1586,7 @@ export function SettingsView({
           <div className="license-note">
             <strong>开源许可：GNU Affero General Public License v3.0 or later (AGPL-3.0-or-later)</strong>
             <br />
-            本桌面端基于 LinkSwift 原版用户脚本构建，完整保留原版脚本的 9 大网盘直链解析能力，
+            本桌面端基于 LinkSwift 原版用户脚本构建，完整保留原版脚本的 9 大网盘直链解析能力并新增蓝奏云原生解析，
             并通过独立持久分区、原生 GM_* 桥接与本地多线程分片引擎提供免浏览器插件的桌面体验。
           </div>
         </section>

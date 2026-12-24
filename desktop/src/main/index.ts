@@ -1,44 +1,96 @@
+import { randomUUID } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import {
   BrowserWindow,
   Menu,
+  Notification,
   Tray,
   app,
+  clipboard,
   nativeImage,
   nativeTheme,
+  net,
   powerSaveBlocker,
+  safeStorage,
+  session,
   shell,
   type NativeImage
 } from 'electron';
-import { isHttpUrl } from '../shared/pans';
-import type { DownloadTelemetryPayload, ToastMessage } from '../shared/types';
+import { formatSpeed } from '../shared/format';
+import { getPanMeta, isHttpUrl } from '../shared/pans';
+import type {
+  ClipboardLinkEvent,
+  DownloadStatus,
+  DownloadTaskSnapshot,
+  DownloadTelemetryPayload,
+  ToastMessage
+} from '../shared/types';
+import { ClipboardWatcher, stripSensitiveQueryParams } from './clipboard-watcher';
 import type { IDownloadEngine } from './download/engine-interface';
 import { UtilityDownloadEngineProxy } from './download/utility-engine-proxy';
+import { AuthWindowManager } from './drivers/auth-window';
+import { BaiduDriver } from './drivers/baidu-driver';
+import { LanzouDriver } from './drivers/lanzou-driver';
+import { QuarkDriver } from './drivers/quark-driver';
+import { DriverRegistry } from './drivers/registry';
+import { WebDavDriver } from './drivers/webdav-driver';
 import { ExternalPusher } from './external';
 import { registerIpcHandlers, type IpcBridgeHandle } from './ipc';
 import { GmXhrService } from './pan/gm-xhr';
+import {
+  BaiduLinkRefreshProvider,
+  BaiduLinkResolver,
+  invalidateStaleBaiduToken
+} from './pan/baidu-link';
+import { LanzouResolver } from './pan/lanzou-resolver';
+import { LinkRefreshCoordinator, type LinkRefreshEvent } from './pan/link-refresh';
 import { resolveVendorDir } from './pan/script-injector';
-import { PanViewManager, createPanSessionCookieBridge } from './pan/view-manager';
+import {
+  PAN_SESSION_PARTITION,
+  PanViewManager,
+  createPanSessionCookieBridge
+} from './pan/view-manager';
 import { isAllowedShellNavigation } from './security-guards';
 import { ConfigStore } from './store/config-store';
 import { GMStore } from './store/gm-store';
+import { ResourceLedgerStore } from './store/resource-ledger';
+import { WebDavMountStore, type SecretCipher } from './store/webdav-store';
 
 // Minimal 16x16 indigo PNG fallback when resources/icon.png is not yet generated
 const FALLBACK_TRAY_ICON_DATA_URL =
   'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAABAAAAAQCAYAAAAf8/9hAAAAKUlEQVR42mP8z8DwnwEJMDIy/kfGjIxM/6lpACMD1QMYGBgYBoYBQwAA1w4J/9cN9H4AAAAASUVORK5CYII=';
 
+const ACTIVE_DOWNLOAD_STATUSES = new Set<DownloadStatus>([
+  'queued',
+  'probing',
+  'downloading',
+  'merging'
+]);
+const TRAY_TOOLTIP_THROTTLE_MS = 1000;
+
 let mainWindow: BrowserWindow | null = null;
 let tray: Tray | null = null;
 let configStore: ConfigStore | null = null;
 let gmStore: GMStore | null = null;
+let resourceLedgerStore: ResourceLedgerStore | null = null;
+let webdavMountStore: WebDavMountStore | null = null;
+let driverRegistry: DriverRegistry | null = null;
+let authWindowManager: AuthWindowManager | null = null;
+const registeredWebDavDriverIds = new Set<string>();
+let clipboardWatcher: ClipboardWatcher | null = null;
 let externalPusher: ExternalPusher | null = null;
 let downloadManager: IDownloadEngine | null = null;
+let refreshCoordinator: LinkRefreshCoordinator | null = null;
 let gmXhrService: GmXhrService | null = null;
 let viewManager: PanViewManager | null = null;
 let ipcHandle: IpcBridgeHandle | null = null;
 let powerSaveBlockerId: number | null = null;
+const prevTaskStatuses = new Map<string, DownloadStatus>();
+let taskStatusesSeeded = false;
+let lastTrayTooltipAt = 0;
+let lastTrayWasActive = false;
 let coreInitialized = false;
 let isQuitting = false;
 
@@ -89,16 +141,183 @@ function sendToast(toast: ToastMessage): void {
   mainWindow.webContents.send('app:toast', toast);
 }
 
-function createTray(): void {
-  if (tray && !tray.isDestroyed()) return;
-  tray = new Tray(loadTrayIcon());
-  tray.setToolTip('LinkSwift Desktop');
+function sendClipboardLink(event: ClipboardLinkEvent): void {
+  if (!mainWindow || mainWindow.isDestroyed() || mainWindow.webContents.isDestroyed()) return;
+  mainWindow.webContents.send('clipboard:link-detected', event);
+}
+
+function updateTrayTooltip(activeCount: number, totalSpeedBps: number): void {
+  if (!tray || tray.isDestroyed()) return;
+  const isActive = activeCount > 0;
+  const now = Date.now();
+  if (isActive === lastTrayWasActive && now - lastTrayTooltipAt < TRAY_TOOLTIP_THROTTLE_MS) {
+    return;
+  }
+  lastTrayWasActive = isActive;
+  lastTrayTooltipAt = now;
+  const tooltip = isActive
+    ? `LinkSwift · ${activeCount} 项下载中 · ${formatSpeed(totalSpeedBps)}`
+    : 'LinkSwift Desktop';
+  tray.setToolTip(tooltip);
+}
+
+function notifyDownloadTransition(title: string, body: string): void {
+  if (!configStore?.get().notifyOnComplete) return;
+  if (mainWindow && !mainWindow.isDestroyed() && mainWindow.isFocused()) return;
+  if (!Notification.isSupported()) return;
+  const notification = new Notification({ title, body });
+  notification.on('click', () => {
+    showMainWindow();
+  });
+  notification.show();
+}
+
+function recordCompletedDownload(task: DownloadTaskSnapshot): void {
+  if (!resourceLedgerStore) return;
+  let safeUrl = stripSensitiveQueryParams(task.finalUrl || task.url);
+  if (!safeUrl) return;
+  if (task.panId) {
+    try {
+      const parsed = new URL(safeUrl);
+      parsed.search = '';
+      parsed.hash = '';
+      safeUrl = parsed.toString();
+    } catch {
+      return;
+    }
+  }
+  const sizeBytes = task.totalBytes > 0 ? task.totalBytes : task.downloadedBytes;
+  void resourceLedgerStore
+    .upsert({
+      title: task.filename,
+      url: safeUrl,
+      ...(task.panId ? { panId: task.panId } : {}),
+      ...(task.targetPath ? { localPath: task.targetPath } : {}),
+      ...(sizeBytes >= 0 ? { sizeBytes } : {}),
+      status: 'completed'
+    })
+    .catch(() => undefined);
+}
+
+function handleTaskTransitions(payload: DownloadTelemetryPayload): void {
+  if (!taskStatusesSeeded) {
+    for (const task of payload.tasks) {
+      const prevStatus = prevTaskStatuses.get(task.id);
+      prevTaskStatuses.set(task.id, task.status);
+      if (prevStatus && ACTIVE_DOWNLOAD_STATUSES.has(prevStatus) && prevStatus !== task.status) {
+        if (task.status === 'completed') {
+          recordCompletedDownload(task);
+          notifyDownloadTransition('下载完成', task.filename);
+        } else if (task.status === 'expired') {
+          notifyDownloadTransition('下载链接已过期', task.filename);
+        }
+      }
+    }
+    if (!payload.activeOnly) {
+      taskStatusesSeeded = true;
+    }
+    return;
+  }
+
+  const currentIds = payload.activeOnly ? null : new Set<string>();
+  for (const task of payload.tasks) {
+    if (currentIds) currentIds.add(task.id);
+    const prevStatus = prevTaskStatuses.get(task.id);
+    prevTaskStatuses.set(task.id, task.status);
+    if (prevStatus === task.status) continue;
+
+    if (task.status === 'completed') {
+      recordCompletedDownload(task);
+      notifyDownloadTransition('下载完成', task.filename);
+    } else if (task.status === 'expired') {
+      notifyDownloadTransition('下载链接已过期', task.filename);
+    }
+  }
+
+  if (currentIds) {
+    for (const id of Array.from(prevTaskStatuses.keys())) {
+      if (!currentIds.has(id)) {
+        prevTaskStatuses.delete(id);
+      }
+    }
+  }
+}
+
+function refreshTrayMenu(): void {
+  if (!tray || tray.isDestroyed()) return;
+  const clipboardWatchEnabled = configStore?.get().clipboardWatch ?? true;
 
   const contextMenu = Menu.buildFromTemplate([
     {
       label: '显示主窗口',
       click: () => {
         showMainWindow();
+      }
+    },
+    {
+      label: '识别剪贴板链接',
+      click: () => {
+        const event = clipboardWatcher?.checkNow(true) ?? null;
+        showMainWindow();
+        if (event) {
+          sendClipboardLink(event);
+        } else {
+          sendToast({
+            id: randomUUID(),
+            level: 'info',
+            text: '剪贴板中未检测到网盘分享或直链'
+          });
+        }
+      }
+    },
+    { type: 'separator' },
+    {
+      label: '全部暂停',
+      click: () => {
+        void downloadManager?.pauseAll().catch(() => undefined);
+      }
+    },
+    {
+      label: '全部继续',
+      click: () => {
+        void downloadManager?.resumeAll().catch(() => undefined);
+      }
+    },
+    {
+      label: '释放闲置网盘内存',
+      click: () => {
+        const keepActive = Boolean(
+          mainWindow &&
+            !mainWindow.isDestroyed() &&
+            mainWindow.isVisible() &&
+            !mainWindow.isMinimized()
+        );
+        const res = viewManager?.hibernateAll({ keepActive });
+        const count = res?.evictedCount ?? 0;
+        sendToast({
+          id: randomUUID(),
+          level: 'info',
+          text: count > 0 ? `已释放 ${count} 个闲置网盘视图内存` : '当前没有可释放的闲置网盘视图'
+        });
+      }
+    },
+    {
+      label: '剪贴板链接监听',
+      type: 'checkbox',
+      checked: clipboardWatchEnabled,
+      click: () => {
+        const next = !(configStore?.get().clipboardWatch ?? true);
+        clipboardWatcher?.setEnabled(next);
+        void configStore
+          ?.update({ clipboardWatch: next })
+          .then((updated) => {
+            refreshTrayMenu();
+            if (mainWindow && !mainWindow.isDestroyed() && !mainWindow.webContents.isDestroyed()) {
+              mainWindow.webContents.send('app:config-changed', updated);
+            }
+          })
+          .catch(() => undefined);
+        refreshTrayMenu();
       }
     },
     { type: 'separator' },
@@ -111,12 +330,62 @@ function createTray(): void {
   ]);
 
   tray.setContextMenu(contextMenu);
+}
+
+function createTray(): void {
+  if (tray && !tray.isDestroyed()) return;
+  tray = new Tray(loadTrayIcon());
+  tray.setToolTip('LinkSwift Desktop');
+  refreshTrayMenu();
   tray.on('click', () => {
     showMainWindow();
   });
   tray.on('double-click', () => {
     showMainWindow();
   });
+}
+
+function createElectronSecretCipher(): SecretCipher {
+  return {
+    isEncryptionAvailable: () => safeStorage.isEncryptionAvailable(),
+    encrypt: (plain: string) => safeStorage.encryptString(plain).toString('base64'),
+    decrypt: (cipherText: string) => safeStorage.decryptString(Buffer.from(cipherText, 'base64'))
+  };
+}
+
+function broadcastScopedGmChange(key: string, value: unknown): void {
+  const scopePanId = key === 'baidu_access_token' ? 'baidu' : undefined;
+  if (value === undefined) {
+    viewManager?.broadcastGmChange({ key, deleted: true }, scopePanId);
+  } else {
+    viewManager?.broadcastGmChange({ key, value }, scopePanId);
+  }
+}
+
+function syncWebDavDrivers(): void {
+  if (!driverRegistry || !webdavMountStore) return;
+  const mounts = webdavMountStore.listPublic();
+  const activeIds = new Set<string>();
+  for (const mount of mounts) {
+    const driverId = `webdav:${mount.id}`;
+    activeIds.add(driverId);
+    if (!driverRegistry.has(driverId)) {
+      driverRegistry.register(
+        new WebDavDriver({
+          mountId: mount.id,
+          store: webdavMountStore,
+          fetchImpl: (url, init) => net.fetch(url, init)
+        })
+      );
+    }
+    registeredWebDavDriverIds.add(driverId);
+  }
+  for (const oldId of Array.from(registeredWebDavDriverIds)) {
+    if (!activeIds.has(oldId)) {
+      driverRegistry.unregister(oldId);
+      registeredWebDavDriverIds.delete(oldId);
+    }
+  }
 }
 
 function ensureCoreServices(): void {
@@ -128,10 +397,23 @@ function ensureCoreServices(): void {
 
   configStore = new ConfigStore(join(userDataDir, 'config.json'), defaultDownloadDir);
   gmStore = new GMStore(join(userDataDir, 'gm-store.json'));
+  resourceLedgerStore = new ResourceLedgerStore(join(userDataDir, 'resource-ledger.json'));
+  webdavMountStore = new WebDavMountStore(
+    join(userDataDir, 'webdav-mounts.json'),
+    createElectronSecretCipher()
+  );
   externalPusher = new ExternalPusher();
 
   const initialConfig = configStore.get();
   nativeTheme.themeSource = initialConfig.theme;
+
+  clipboardWatcher = new ClipboardWatcher({
+    readText: () => clipboard.readText(),
+    enabled: initialConfig.clipboardWatch,
+    onLink: (event) => {
+      sendClipboardLink(event);
+    }
+  });
 
   const logDir = join(userDataDir, 'logs');
 
@@ -144,9 +426,94 @@ function ensureCoreServices(): void {
     maxConcurrentTasks: initialConfig.maxConcurrentTasks,
     speedLimitBps: initialConfig.speedLimitBps,
     adaptiveConcurrency: initialConfig.adaptiveConcurrency,
+    archiveByPan: initialConfig.archiveByPan,
     onTelemetry: (payload: DownloadTelemetryPayload) => {
       syncPowerSaveBlocker(payload.activeCount > 0);
+      updateTrayTooltip(payload.activeCount, payload.totalSpeedBps);
+      handleTaskTransitions(payload);
+      refreshCoordinator?.handleTelemetry(payload);
       ipcHandle?.broadcastTelemetry(payload);
+    }
+  });
+
+  const baiduResolver = new BaiduLinkResolver({
+    fetchImpl: (url, init) => net.fetch(url, init)
+  });
+  const baiduProvider = new BaiduLinkRefreshProvider(baiduResolver, {
+    getAccessToken: () => gmStore?.get<string>('baidu_access_token'),
+    onTokenExpired: (expiredToken: string) => {
+      if (gmStore && invalidateStaleBaiduToken(gmStore, expiredToken)) {
+        viewManager?.broadcastGmChange({ key: 'baidu_access_token', deleted: true }, 'baidu');
+      }
+    }
+  });
+
+  const panSession = session.fromPartition(PAN_SESSION_PARTITION);
+  const quarkMeta = getPanMeta('quark');
+  driverRegistry = new DriverRegistry();
+  driverRegistry.register(
+    new BaiduDriver({
+      gmStore,
+      fetchImpl: (url, init) => net.fetch(url, init),
+      linkResolver: baiduResolver,
+      onGmChanged: broadcastScopedGmChange
+    })
+  );
+  driverRegistry.register(
+    new QuarkDriver({
+      getCookieHeader: async (url: string) => {
+        const cookies = await panSession.cookies.get({ url });
+        return cookies.map((c) => `${c.name}=${c.value}`).join('; ');
+      },
+      hasAuthCookies: async () => {
+        const cookies = await panSession.cookies.get({ domain: 'quark.cn' });
+        return cookies.some(
+          (c) =>
+            quarkMeta.authCookieNames.includes(c.name) &&
+            typeof c.value === 'string' &&
+            c.value.trim().length > 0
+        );
+      },
+      clearAuthCookies: async () => {
+        const cookies = await panSession.cookies.get({ domain: 'quark.cn' });
+        for (const cookie of cookies) {
+          if (!quarkMeta.authCookieNames.includes(cookie.name)) continue;
+          const host = (cookie.domain || 'pan.quark.cn').replace(/^\.+/, '');
+          const cookiePath = cookie.path || '/';
+          await panSession.cookies
+            .remove(`https://${host}${cookiePath}`, cookie.name)
+            .catch(() => undefined);
+          if (!cookie.secure) {
+            await panSession.cookies
+              .remove(`http://${host}${cookiePath}`, cookie.name)
+              .catch(() => undefined);
+          }
+        }
+      },
+      fetchImpl: (url, init) => net.fetch(url, init)
+    })
+  );
+  driverRegistry.register(new LanzouDriver(new LanzouResolver()));
+  syncWebDavDrivers();
+
+  authWindowManager = new AuthWindowManager({
+    gmStore,
+    onGmChanged: broadcastScopedGmChange
+  });
+  refreshCoordinator = new LinkRefreshCoordinator({
+    engine: downloadManager,
+    providers: [baiduProvider],
+    onEvent: (event: LinkRefreshEvent) => {
+      ipcHandle?.notifyLinkRefresh(event);
+      if (event.outcome === 'exhausted') {
+        sendToast({
+          id: randomUUID(),
+          level: 'error',
+          text: '下载直链已失效，自动刷新未成功，请重新打开网盘页面后重试',
+          actionLabel: '查看下载',
+          actionRoute: 'downloads'
+        });
+      }
     }
   });
 
@@ -154,6 +521,7 @@ function ensureCoreServices(): void {
   gmXhrService = new GmXhrService(cookieBridge);
 
   createTray();
+  clipboardWatcher.start();
 }
 
 export { isAllowedShellNavigation };
@@ -218,6 +586,7 @@ function createMainWindow(): void {
     vendorDir,
     gmXhrService: gmXhrService!,
     downloadManager: downloadManager!,
+    idleTimeoutMinutes: currentConfig.viewIdleTimeoutMinutes,
     onPanStateChanged: (state) => {
       if (mainWindow && !mainWindow.isDestroyed() && !mainWindow.webContents.isDestroyed()) {
         mainWindow.webContents.send('pan:state-changed', state);
@@ -237,21 +606,42 @@ function createMainWindow(): void {
     mainWindow,
     configStore: configStore!,
     gmStore: gmStore!,
+    resourceLedgerStore: resourceLedgerStore!,
+    clipboardWatcher: clipboardWatcher!,
     downloadManager: downloadManager!,
     externalPusher: externalPusher!,
     viewManager,
     gmXhrService: gmXhrService!,
-    sendToast
+    driverRegistry: driverRegistry!,
+    webdavMountStore: webdavMountStore!,
+    authWindowManager: authWindowManager!,
+    onWebDavMountsChanged: syncWebDavDrivers,
+    webDavFetch: (url, init) => net.fetch(url, init),
+    sendToast,
+    onConfigUpdated: () => {
+      refreshTrayMenu();
+    }
   });
 
   mainWindow.once('ready-to-show', () => {
     mainWindow?.show();
   });
 
+  mainWindow.on('show', () => {
+    viewManager?.restoreActiveIfNeeded();
+  });
+
+  mainWindow.on('restore', () => {
+    viewManager?.restoreActiveIfNeeded();
+  });
+
   mainWindow.on('close', (event) => {
     if (!isQuitting && configStore?.get().minimizeToTray) {
       event.preventDefault();
       mainWindow?.hide();
+      if (configStore?.get().hibernateOnTray) {
+        viewManager?.hibernateAll({ keepActive: false });
+      }
     }
   });
 
@@ -304,6 +694,12 @@ if (!gotSingleInstanceLock) {
     isQuitting = true;
 
     void (async () => {
+      clipboardWatcher?.dispose();
+      clipboardWatcher = null;
+      refreshCoordinator?.stop();
+      refreshCoordinator = null;
+      authWindowManager?.dispose();
+      authWindowManager = null;
       ipcHandle?.dispose();
       ipcHandle = null;
       viewManager?.disposeAll();
@@ -312,7 +708,9 @@ if (!gotSingleInstanceLock) {
         await Promise.allSettled([
           downloadManager?.shutdown(),
           configStore?.flush(),
-          gmStore?.flush()
+          gmStore?.flush(),
+          resourceLedgerStore?.flush(),
+          webdavMountStore?.flush()
         ]);
       } finally {
         syncPowerSaveBlocker(false);

@@ -117,6 +117,49 @@ export const PANS: readonly PanMeta[] = [
     cookieDomains: ['guangyapan.com'],
     authCookieNames: ['token', 'session'],
     shareUrlPatterns: [/^https?:\/\/(?:www\.)?guangyapan\.com\/(?:s|box\/share)\//i]
+  },
+  {
+    id: 'lanzou',
+    name: '蓝奏云',
+    shortName: '蓝奏',
+    homeUrl: 'https://pc.woozooo.com/account.php?action=login',
+    domains: [
+      'woozooo.com',
+      'lanzou.com',
+      'lanzoub.com',
+      'lanzouc.com',
+      'lanzoud.com',
+      'lanzoue.com',
+      'lanzouf.com',
+      'lanzoug.com',
+      'lanzouh.com',
+      'lanzoui.com',
+      'lanzouj.com',
+      'lanzouk.com',
+      'lanzoul.com',
+      'lanzoum.com',
+      'lanzoun.com',
+      'lanzouo.com',
+      'lanzoup.com',
+      'lanzouq.com',
+      'lanzour.com',
+      'lanzous.com',
+      'lanzout.com',
+      'lanzouu.com',
+      'lanzouv.com',
+      'lanzouw.com',
+      'lanzoux.com',
+      'lanzouy.com',
+      'lanzou.cn',
+      'lanzn.com',
+      'lanzv.com'
+    ],
+    accentColor: '#0EA5E9',
+    cookieDomains: ['woozooo.com'],
+    authCookieNames: ['phpdisk_info'],
+    shareUrlPatterns: [
+      /^https?:\/\/(?:[a-z0-9-]+\.)*(?:lanzou[a-z]?\.com|lanzou\.cn|lanzn\.com|lanzv\.com|woozooo\.com)\/(?!mydisk\.php|account\.php)[A-Za-z0-9_-]{4,}/i
+    ]
   }
 ];
 

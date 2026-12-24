@@ -3,7 +3,8 @@ import { tmpdir } from 'node:os';
 import { describe, expect, it } from 'vitest';
 import {
   isAllowedShellNavigation,
-  validateLocalPath
+  validateLocalPath,
+  validatePanShareUrl
 } from '../../src/main/security-guards';
 
 describe('security-guards', () => {
@@ -114,6 +115,33 @@ describe('security-guards', () => {
       expect(isAllowedShellNavigation(rendererIndexFileUrl, devUrl, rendererIndexFileUrl)).toBe(
         false
       );
+    });
+  });
+
+  describe('validatePanShareUrl', () => {
+    it('accepts valid http/https URLs belonging to the requested pan', () => {
+      expect(validatePanShareUrl('baidu', 'https://pan.baidu.com/s/1abc?pwd=1234')).toBe(
+        'https://pan.baidu.com/s/1abc?pwd=1234'
+      );
+      expect(validatePanShareUrl('quark', '  https://pan.quark.cn/s/9xyz  ')).toBe(
+        'https://pan.quark.cn/s/9xyz'
+      );
+      expect(validatePanShareUrl('lanzou', 'https://wwa.lanzoui.com/iTest123')).toBe(
+        'https://wwa.lanzoui.com/iTest123'
+      );
+    });
+
+    it('rejects cross-pan, non-HTTP, credentialed, control-char, and malformed URLs', () => {
+      expect(validatePanShareUrl('baidu', 'https://pan.quark.cn/s/9xyz')).toBeNull();
+      expect(validatePanShareUrl('baidu', 'https://evil.example/s/1abc')).toBeNull();
+      expect(validatePanShareUrl('baidu', 'https://user:pass@pan.baidu.com/s/1abc')).toBeNull();
+      expect(validatePanShareUrl('baidu', 'https://user@pan.baidu.com/s/1abc')).toBeNull();
+      expect(validatePanShareUrl('baidu', 'https://pan.baidu.com/s/1a\nbc')).toBeNull();
+      expect(validatePanShareUrl('baidu', 'https://pan.baidu.com/s/1a\0bc')).toBeNull();
+      expect(validatePanShareUrl('baidu', 'javascript:alert(1)')).toBeNull();
+      expect(validatePanShareUrl('baidu', 'file:///C:/secret')).toBeNull();
+      expect(validatePanShareUrl('baidu', 'not-a-url')).toBeNull();
+      expect(validatePanShareUrl('baidu', null)).toBeNull();
     });
   });
 });

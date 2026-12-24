@@ -3,7 +3,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { ConfigStore, createDefaultConfig } from '../../src/main/store/config-store';
-import type { ThemeMode } from '../../src/shared/types';
+import { PANS } from '../../src/shared/pans';
+import type { PanId, StartupViewMode, ThemeMode } from '../../src/shared/types';
 
 const tempDirs: string[] = [];
 
@@ -36,7 +37,7 @@ describe('createDefaultConfig', () => {
     const cfg = createDefaultConfig('D:\\Downloads');
     expect(cfg).toEqual({
       downloadDir: 'D:\\Downloads',
-      defaultThreads: 8,
+      defaultThreads: 16,
       maxConcurrentTasks: 3,
       speedLimitBps: 0,
       theme: 'light',
@@ -44,6 +45,15 @@ describe('createDefaultConfig', () => {
       minimizeToTray: false,
       autoInterceptScriptDownload: true,
       adaptiveConcurrency: true,
+      startupView: 'hub',
+      panOrder: PANS.map((pan) => pan.id),
+      hiddenPans: [],
+      customSites: [],
+      viewIdleTimeoutMinutes: 5,
+      hibernateOnTray: true,
+      archiveByPan: false,
+      clipboardWatch: true,
+      notifyOnComplete: true,
       external: {
         aria2: [
           {
@@ -87,7 +97,7 @@ describe('ConfigStore', () => {
     snapshot.external.abdm.apiKey = 'leaked';
 
     const fresh = store.get();
-    expect(fresh.defaultThreads).toBe(8);
+    expect(fresh.defaultThreads).toBe(16);
     expect(fresh.external.aria2[0].name).toBe('本地 Aria2');
     expect(fresh.external.abdm.apiKey).toBe('');
   });
@@ -280,5 +290,95 @@ describe('ConfigStore', () => {
     await store.flush();
 
     expect(new ConfigStore(file, 'C:\\DL').get().adaptiveConcurrency).toBe(false);
+  });
+
+  it('normalizes v1.1 hub, panOrder, hiddenPans, customSites, and hibernation/archive fields', async () => {
+    const dir = makeTempDir();
+    const file = join(dir, 'v11.json');
+
+    writeFileSync(
+      file,
+      JSON.stringify({
+        startupView: 'invalid-mode',
+        panOrder: ['quark', 'baidu', 'quark', 'not-a-pan'],
+        hiddenPans: ['xunlei', 'xunlei', 'bogus', 'uc'],
+        customSites: [
+          { id: 'alist', name: '  My AList  ', url: 'https://alist.example.com', accentColor: '#2563EB' },
+          { id: 'bad-js', name: 'XSS', url: 'javascript:alert(1)' },
+          { id: 'bad-file', name: 'Local', url: 'file:///C:/Windows/win.ini' },
+          { id: 'bad-data', name: 'Data', url: 'data:text/html,hi' },
+          { id: 'bad-creds', name: 'Creds', url: 'https://user:secret@nas.example.com' },
+          { id: '', name: '', url: 'http://192.168.1.10:5244', accentColor: 'not-a-color' }
+        ],
+        viewIdleTimeoutMinutes: 120,
+        hibernateOnTray: 'nope',
+        archiveByPan: true,
+        clipboardWatch: false,
+        notifyOnComplete: 'nope'
+      }),
+      'utf8'
+    );
+
+    const store = new ConfigStore(file, 'C:\\DL');
+    const loaded = store.get();
+
+    expect(loaded.startupView).toBe('hub');
+    expect(loaded.panOrder.slice(0, 2)).toEqual(['quark', 'baidu']);
+    expect(loaded.panOrder).toHaveLength(PANS.length);
+    expect(new Set(loaded.panOrder).size).toBe(PANS.length);
+    expect(loaded.hiddenPans).toEqual(['xunlei', 'uc']);
+    expect(loaded.customSites).toHaveLength(2);
+    expect(loaded.customSites[0]).toEqual({
+      id: 'alist',
+      name: 'My AList',
+      url: 'https://alist.example.com',
+      accentColor: '#2563EB'
+    });
+    expect(loaded.customSites[1]).toMatchObject({
+      name: '192.168.1.10',
+      url: 'http://192.168.1.10:5244'
+    });
+    expect(loaded.customSites[1].id.length).toBeGreaterThan(0);
+    expect(loaded.customSites[1].accentColor).toBeUndefined();
+    expect(loaded.viewIdleTimeoutMinutes).toBe(60);
+    expect(loaded.hibernateOnTray).toBe(true);
+    expect(loaded.archiveByPan).toBe(true);
+    expect(loaded.clipboardWatch).toBe(false);
+    expect(loaded.notifyOnComplete).toBe(true);
+
+    // Updates clamp timeout to 0..60, cap customSites at 12, and validate startupView
+    const fifteenSites = Array.from({ length: 15 }, (_, idx) => ({
+      id: `s-${idx}`,
+      name: `Site ${idx}`,
+      url: `https://site-${idx}.example.com`
+    }));
+
+    await store.update({
+      startupView: 'last-pan' as StartupViewMode,
+      viewIdleTimeoutMinutes: -5,
+      customSites: fifteenSites,
+      hiddenPans: ['baidu', 'invalid' as unknown as PanId],
+      hibernateOnTray: false,
+      notifyOnComplete: false
+    });
+
+    const updated = store.get();
+    expect(updated.startupView).toBe('last-pan');
+    expect(updated.viewIdleTimeoutMinutes).toBe(0);
+    expect(updated.customSites).toHaveLength(12);
+    expect(updated.hiddenPans).toEqual(['baidu']);
+    expect(updated.hibernateOnTray).toBe(false);
+    expect(updated.notifyOnComplete).toBe(false);
+
+    // NaN preserves previous valid timeout instead of corrupting
+    await store.update({ viewIdleTimeoutMinutes: 15 });
+    await store.update({ viewIdleTimeoutMinutes: Number.NaN });
+    expect(store.get().viewIdleTimeoutMinutes).toBe(15);
+
+    await store.flush();
+    const reloaded = new ConfigStore(file, 'C:\\DL').get();
+    expect(reloaded.startupView).toBe('last-pan');
+    expect(reloaded.viewIdleTimeoutMinutes).toBe(15);
+    expect(reloaded.customSites).toHaveLength(12);
   });
 });

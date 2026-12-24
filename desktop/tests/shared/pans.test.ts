@@ -9,7 +9,7 @@ import {
 import type { PanId } from '../../src/shared/types';
 
 describe('PANS catalog & metadata', () => {
-  it('defines all 9 pans in the expected order', () => {
+  it('defines all 10 pans in the expected order', () => {
     const ids = PANS.map((p) => p.id);
     expect(ids).toEqual<PanId[]>([
       'baidu',
@@ -20,7 +20,8 @@ describe('PANS catalog & metadata', () => {
       'mcloud',
       'tcloud',
       'uc',
-      'guangya'
+      'guangya',
+      'lanzou'
     ]);
   });
 
@@ -56,6 +57,9 @@ describe('PANS catalog & metadata', () => {
     expect(tcloud.homeUrl).toBe('https://cloud.189.cn/web/main/');
     expect(tcloud.authCookieNames).not.toContain('SESSIONID');
     expect(tcloud.authCookieNames).toEqual(expect.arrayContaining(['COOKIE_LOGIN_USER', 'SSON']));
+
+    const lanzou = getPanMeta('lanzou');
+    expect(lanzou.homeUrl).toBe('https://pc.woozooo.com/account.php?action=login');
   });
 
   it('matches all 9 pans and domain variants via getPanByUrl', () => {
@@ -78,7 +82,11 @@ describe('PANS catalog & metadata', () => {
       ['https://cloud.189.cn/t/abcDEF123', 'tcloud'],
       ['https://cloud.189.cn/web/share?code=abcDEF', 'tcloud'],
       ['https://drive.uc.cn/s/9876543210abc', 'uc'],
-      ['https://www.guangyapan.com/box/share/12345', 'guangya']
+      ['https://www.guangyapan.com/box/share/12345', 'guangya'],
+      ['https://wwa.lanzoum.com/iAbCdEf', 'lanzou'],
+      ['https://www.lanzoux.com/iXyZ123', 'lanzou'],
+      ['https://pan.lanzoui.com/b0123abcd', 'lanzou'],
+      ['https://pc.woozooo.com/mydisk.php', 'lanzou']
     ];
 
     for (const [url, expected] of cases) {
@@ -90,6 +98,8 @@ describe('PANS catalog & metadata', () => {
     expect(getPanByUrl('https://evil123pan.com/s/abc')).toBeUndefined();
     expect(getPanByUrl('https://fake-baidu.com/s/1')).toBeUndefined();
     expect(getPanByUrl('https://pan.baidu.com.evil.com/s/1')).toBeUndefined();
+    expect(getPanByUrl('https://evil-lanzoum.com/iabc')).toBeUndefined();
+    expect(getPanByUrl('https://lanzoum.com.evil.com/iabc')).toBeUndefined();
     expect(getPanByUrl('not-a-url')).toBeUndefined();
     expect(getPanByUrl('javascript:alert(1)')).toBeUndefined();
   });
@@ -129,7 +139,9 @@ describe('detectShareLink', () => {
       ['https://cloud.189.cn/t/a1b2c3d4e5f6', 'tcloud'],
       ['https://cloud.189.cn/web/share?code=ab12cd', 'tcloud'],
       ['https://drive.uc.cn/s/1122334455aa', 'uc'],
-      ['https://www.guangyapan.com/s/998877', 'guangya']
+      ['https://www.guangyapan.com/s/998877', 'guangya'],
+      ['https://wwa.lanzoum.com/iAbCdEf', 'lanzou'],
+      ['https://www.lanzoux.com/b0123456', 'lanzou']
     ];
 
     for (const [url, panId] of shareUrls) {
@@ -200,6 +212,14 @@ describe('detectShareLink', () => {
       panId: 'quark',
       url: 'https://pan.quark.cn/s/abc123456789',
       extractCode: 'Q1w2'
+    });
+
+    const lanzouText = '蓝奏云链接：https://wwa.lanzoum.com/iAbCdEf 密码: 12ab';
+    expect(detectShareLink(lanzouText)).toEqual({
+      kind: 'pan',
+      panId: 'lanzou',
+      url: 'https://wwa.lanzoum.com/iAbCdEf',
+      extractCode: '12ab'
     });
   });
 

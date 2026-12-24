@@ -153,6 +153,15 @@ function createConfigFixture(adaptiveConcurrency: boolean): AppConfig {
     minimizeToTray: false,
     autoInterceptScriptDownload: true,
     adaptiveConcurrency,
+    startupView: 'hub',
+    panOrder: ['baidu', 'quark', 'aliyun', 'pan123', 'xunlei', 'mcloud', 'tcloud', 'uc', 'guangya', 'lanzou'],
+    hiddenPans: [],
+    customSites: [],
+    viewIdleTimeoutMinutes: 5,
+    hibernateOnTray: true,
+    archiveByPan: false,
+    clipboardWatch: true,
+    notifyOnComplete: true,
     external: {
       aria2: [
         {

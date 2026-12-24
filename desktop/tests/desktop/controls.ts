@@ -52,8 +52,17 @@ export async function exercise(stage: string, origin: string) {
       throw new Error(file + ': missing progress or completion action');
     }
   };
+  await wait('默认进入聚合工作台', () => document.querySelector('.hub-view'));
+  const bootStats = await api.pan.getRuntimeStats();
+  if (bootStats.liveViewCount !== 0) {
+    throw new Error('Expected 0 live pan views on Hub cold start, got ' + bootStats.liveViewCount);
+  }
+  const downloadsBtn = await wait('下载中心按钮', () =>
+    document.querySelector<HTMLButtonElement>('button[aria-label="打开下载中心"]')
+  );
+  downloadsBtn.click();
   const density = (name: string) => document.querySelector<HTMLButtonElement>('[data-density-option="' + name + '"]');
-  await wait('默认进入下载中心', () => density('standard') && !density('standard')!.disabled);
+  await wait('进入下载中心', () => density('standard') && !density('standard')!.disabled);
   await wait('列表密度', () => density(stage === 'pause' ? 'standard' : 'compact')?.getAttribute('aria-pressed') === 'true');
   if (stage === 'pause') {
     density('compact')!.click();

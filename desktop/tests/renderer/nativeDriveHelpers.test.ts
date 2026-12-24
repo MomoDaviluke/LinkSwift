@@ -1,0 +1,232 @@
+import { describe, expect, it, vi } from 'vitest';
+import type { NativeBreadcrumb, NativeFileEntry } from '../../src/shared/types';
+
+interface WebDavDraft {
+  name: string;
+  baseUrl: string;
+  rootPath: string;
+  username: string;
+  password: string;
+  editingOrigin?: string;
+  hasExistingPassword?: boolean;
+}
+
+const {
+  toggleEntrySelection,
+  selectAllDownloadable,
+  getSelectedDownloadableEntries,
+  computeSelectedTotalBytes,
+  pushDirBreadcrumb,
+  popBreadcrumbTo,
+  mergePaginatedEntries,
+  validateWebDavDraft
+} = await vi.importActual<{
+  toggleEntrySelection: (selectedIds: ReadonlySet<string>, entryId: string) => Set<string>;
+  selectAllDownloadable: (items: readonly NativeFileEntry[]) => Set<string>;
+  getSelectedDownloadableEntries: (
+    items: readonly NativeFileEntry[],
+    selectedIds: ReadonlySet<string>
+  ) => NativeFileEntry[];
+  computeSelectedTotalBytes: (entries: readonly NativeFileEntry[]) => number;
+  pushDirBreadcrumb: (
+    trail: readonly NativeBreadcrumb[],
+    entry: NativeFileEntry
+  ) => NativeBreadcrumb[];
+  popBreadcrumbTo: (trail: readonly NativeBreadcrumb[], index: number) => NativeBreadcrumb[];
+  mergePaginatedEntries: (
+    existing: readonly NativeFileEntry[],
+    incoming: readonly NativeFileEntry[]
+  ) => NativeFileEntry[];
+  validateWebDavDraft: (draft: WebDavDraft) => string | null;
+}>('../../src/renderer/nativeDriveHelpers');
+
+function makeEntry(overrides: Partial<NativeFileEntry> = {}): NativeFileEntry {
+  return {
+    id: 'file-1',
+    name: 'video.mp4',
+    path: '/video.mp4',
+    isDir: false,
+    sizeBytes: 1024,
+    updatedAt: 1700000000000,
+    driverId: 'baidu',
+    ...overrides
+  };
+}
+
+describe('selection helpers', () => {
+  it('toggles selection without mutating original set', () => {
+    const initial = new Set(['a']);
+    const added = toggleEntrySelection(initial, 'b');
+    expect([...added]).toEqual(['a', 'b']);
+    expect([...initial]).toEqual(['a']);
+
+    const removed = toggleEntrySelection(added, 'a');
+    expect([...removed]).toEqual(['b']);
+    expect([...added]).toEqual(['a', 'b']);
+  });
+
+  it('selects only downloadable files and skips directories', () => {
+    const items: NativeFileEntry[] = [
+      makeEntry({ id: 'dir-1', name: 'Movies', isDir: true, sizeBytes: 0 }),
+      makeEntry({ id: 'f-1', name: 'a.zip', sizeBytes: 500 }),
+      makeEntry({ id: 'f-2', name: 'b.zip', sizeBytes: 1500 }),
+      makeEntry({ id: '', name: 'missing-id.zip', sizeBytes: 100 })
+    ];
+    expect([...selectAllDownloadable(items)]).toEqual(['f-1', 'f-2']);
+  });
+
+  it('returns selected downloadable entries preserving list order', () => {
+    const items: NativeFileEntry[] = [
+      makeEntry({ id: 'dir-1', isDir: true, sizeBytes: 0 }),
+      makeEntry({ id: 'f-1', name: 'first.bin', sizeBytes: 200 }),
+      makeEntry({ id: 'f-2', name: 'second.bin', sizeBytes: 300 }),
+      makeEntry({ id: 'f-3', name: 'third.bin', sizeBytes: 400 })
+    ];
+    const selected = new Set(['f-3', 'dir-1', 'f-1', 'non-existent']);
+    expect(getSelectedDownloadableEntries(items, selected).map((e) => e.id)).toEqual([
+      'f-1',
+      'f-3'
+    ]);
+  });
+
+  it('computes total bytes safely ignoring dirs and invalid sizes', () => {
+    const entries: NativeFileEntry[] = [
+      makeEntry({ id: 'dir', isDir: true, sizeBytes: 9999 }),
+      makeEntry({ id: 'a', sizeBytes: 1024 }),
+      makeEntry({ id: 'b', sizeBytes: 2048 }),
+      makeEntry({ id: 'c', sizeBytes: -50 }),
+      makeEntry({ id: 'd', sizeBytes: Number.NaN }),
+      makeEntry({ id: 'e', sizeBytes: 0 })
+    ];
+    expect(computeSelectedTotalBytes(entries)).toBe(3072);
+  });
+});
+
+describe('breadcrumb helpers', () => {
+  it('pushes dir entries using dirId and avoids duplicates by truncating', () => {
+    const root: NativeBreadcrumb[] = [{ label: '全部文件', path: '/', dirId: '0' }];
+    const docs = makeEntry({ id: 'dir-docs', name: '文档', path: '/文档', isDir: true });
+    const sub = makeEntry({ id: 'dir-sub', name: '2026', path: '/文档/2026', isDir: true });
+
+    const trail1 = pushDirBreadcrumb(root, docs);
+    expect(trail1).toEqual([
+      { label: '全部文件', path: '/', dirId: '0' },
+      { label: '文档', path: '/文档', dirId: 'dir-docs' }
+    ]);
+    expect(root).toHaveLength(1);
+
+    const trail2 = pushDirBreadcrumb(trail1, sub);
+    expect(trail2).toHaveLength(3);
+
+    const backToDocs = pushDirBreadcrumb(trail2, docs);
+    expect(backToDocs).toEqual(trail1);
+  });
+
+  it('pops breadcrumb safely and clamps out-of-range indices', () => {
+    const trail: NativeBreadcrumb[] = [
+      { label: '全部文件', path: '/' },
+      { label: 'A', path: '/A' },
+      { label: 'B', path: '/A/B' }
+    ];
+    expect(popBreadcrumbTo(trail, 1)).toEqual([
+      { label: '全部文件', path: '/' },
+      { label: 'A', path: '/A' }
+    ]);
+    expect(popBreadcrumbTo(trail, -3)).toEqual([{ label: '全部文件', path: '/' }]);
+    expect(popBreadcrumbTo(trail, 99)).toEqual(trail);
+    expect(popBreadcrumbTo([], 0)).toEqual([]);
+  });
+});
+
+describe('mergePaginatedEntries', () => {
+  it('deduplicates incoming entries by id while preserving order', () => {
+    const existing = [makeEntry({ id: '1', name: 'one' }), makeEntry({ id: '2', name: 'two' })];
+    const incoming = [
+      makeEntry({ id: '2', name: 'two-dup' }),
+      makeEntry({ id: '3', name: 'three' }),
+      makeEntry({ id: '1', name: 'one-dup' }),
+      makeEntry({ id: '4', name: 'four' }),
+      makeEntry({ id: '4', name: 'four-dup' })
+    ];
+    const merged = mergePaginatedEntries(existing, incoming);
+    expect(merged.map((e) => `${e.id}:${e.name}`)).toEqual([
+      '1:one',
+      '2:two',
+      '3:three',
+      '4:four'
+    ]);
+    expect(existing).toHaveLength(2);
+  });
+});
+
+describe('validateWebDavDraft', () => {
+  const validDraft: WebDavDraft = {
+    name: '家庭 OpenList',
+    baseUrl: 'https://alist.example.com/dav',
+    rootPath: '/media',
+    username: 'admin',
+    password: 'secret'
+  };
+
+  it('accepts valid drafts including empty rootPath or literal encoded percent', () => {
+    expect(validateWebDavDraft(validDraft)).toBeNull();
+    expect(validateWebDavDraft({ ...validDraft, rootPath: '/' })).toBeNull();
+    expect(validateWebDavDraft({ ...validDraft, rootPath: '' })).toBeNull();
+    expect(validateWebDavDraft({ ...validDraft, rootPath: '/100%25' })).toBeNull();
+    expect(validateWebDavDraft({ ...validDraft, baseUrl: 'http://192.168.1.10:5244/dav' })).toBeNull();
+  });
+
+  it('validates name constraints', () => {
+    expect(validateWebDavDraft({ ...validDraft, name: '   ' })).toBeTruthy();
+    expect(validateWebDavDraft({ ...validDraft, name: 'a'.repeat(49) })).toBeTruthy();
+    expect(validateWebDavDraft({ ...validDraft, name: 'bad\nname' })).toBeTruthy();
+  });
+
+  it('validates baseUrl protocol, credentials, and control chars', () => {
+    expect(validateWebDavDraft({ ...validDraft, baseUrl: '' })).toBeTruthy();
+    expect(validateWebDavDraft({ ...validDraft, baseUrl: 'ftp://nas.local/dav' })).toBeTruthy();
+    expect(validateWebDavDraft({ ...validDraft, baseUrl: 'https://user:pass@nas.local/dav' })).toBeTruthy();
+    expect(validateWebDavDraft({ ...validDraft, baseUrl: 'https://nas.local/\r\ndav' })).toBeTruthy();
+    expect(validateWebDavDraft({ ...validDraft, baseUrl: 'not-a-url' })).toBeTruthy();
+  });
+
+  it('rejects rootPath traversal, backslashes, and unsafe encoded segments', () => {
+    expect(validateWebDavDraft({ ...validDraft, rootPath: '/a/../b' })).toBeTruthy();
+    expect(validateWebDavDraft({ ...validDraft, rootPath: '/a\\b' })).toBeTruthy();
+    expect(validateWebDavDraft({ ...validDraft, rootPath: '/%2e%2e/secret' })).toBeTruthy();
+    expect(validateWebDavDraft({ ...validDraft, rootPath: '/%252e%252e/secret' })).toBeTruthy();
+    expect(validateWebDavDraft({ ...validDraft, rootPath: '/bad%zz' })).toBeTruthy();
+  });
+
+  it('handles editing origin change with existing password left blank', () => {
+    expect(
+      validateWebDavDraft({
+        ...validDraft,
+        baseUrl: 'https://alist.example.com/new-dav',
+        password: '',
+        editingOrigin: 'https://alist.example.com',
+        hasExistingPassword: true
+      })
+    ).toBeNull();
+
+    expect(
+      validateWebDavDraft({
+        ...validDraft,
+        baseUrl: 'https://other.example.com/dav',
+        password: '',
+        editingOrigin: 'https://alist.example.com',
+        hasExistingPassword: true
+      })
+    ).toContain('重新输入密码');
+
+    expect(
+      validateWebDavDraft({
+        ...validDraft,
+        baseUrl: 'https://other.example.com/dav',
+        password: 'new-password',
+        editingOrigin: 'https://alist.example.com',
+        hasExistingPassword: true
+      })
+    ).toBeNull();
+  });
+});

@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { memo, useEffect, useRef, useState } from 'react';
 import {
   ArrowLeft,
   ArrowRight,
@@ -6,17 +6,25 @@ import {
   ChevronRight,
   Eraser,
   Globe,
+  HardDrive,
+  LayoutGrid,
+  MemoryStick,
   Minus,
+  Pencil,
   RotateCw,
   Sparkles,
   Square,
   X
 } from 'lucide-react';
 import type {
+  DriverMode,
+  PanId,
   PanMeta,
   PanNavAction,
+  PanRuntimeStats,
   PanViewState,
   ToastMessage,
+  WebDavMountPublic,
   WindowControlAction
 } from '../../shared/types';
 import type { ViewMode } from '../store/useAppStore';
@@ -26,13 +34,21 @@ export interface TopBarProps {
   viewMode: ViewMode;
   panMeta: PanMeta;
   panState: PanViewState;
+  runtimeStats: PanRuntimeStats;
   activeDownloadCount: number;
   totalDownloadCount: number;
   scriptMenuOpen: boolean;
   toast: ToastMessage | null;
+  activePanHasNativeDriver?: boolean;
+  activePanDisplayMode?: DriverMode;
+  activeWebDavMount?: WebDavMountPublic | null;
+  onSetPanDisplayMode?: (panId: PanId, mode: DriverMode) => void;
+  onEditWebDavMount?: () => void;
   onPanAction: (action: PanNavAction) => void;
   onToggleScriptMenu: () => void;
   onReturnToPan: () => void;
+  onOpenHub: () => void;
+  onHibernateIdle: () => void;
   onCopyUrl: (url: string) => void;
   onToastAction: (route: 'downloads' | 'settings') => void;
   onDismissToast: () => void;
@@ -50,17 +66,25 @@ function formatCompactUrl(rawUrl: string): string {
   }
 }
 
-export function TopBar({
+export const TopBar = memo(function TopBar({
   viewMode,
   panMeta,
   panState,
+  runtimeStats,
   activeDownloadCount,
   totalDownloadCount,
   scriptMenuOpen,
   toast,
+  activePanHasNativeDriver = false,
+  activePanDisplayMode = 'compat-web',
+  activeWebDavMount = null,
+  onSetPanDisplayMode,
+  onEditWebDavMount,
   onPanAction,
   onToggleScriptMenu,
   onReturnToPan,
+  onOpenHub,
+  onHibernateIdle,
   onCopyUrl,
   onToastAction,
   onDismissToast,
@@ -102,68 +126,149 @@ export function TopBar({
     <header className="topbar">
       <div className="topbar-left">
         {viewMode === 'pan' ? (
+          activePanHasNativeDriver && activePanDisplayMode === 'native' ? (
+            <>
+              <span className="topbar-title">{panMeta.name}</span>
+              <span className="status-chip ok">原生模式</span>
+              <span className="topbar-sep" aria-hidden="true" />
+              {onSetPanDisplayMode && (
+                <button
+                  type="button"
+                  className="btn-soft no-drag"
+                  onClick={() => onSetPanDisplayMode(panMeta.id, 'compat-web')}
+                  title="切换到网页兼容模式（遇到验证码或特殊网页操作时使用）"
+                >
+                  <Globe size={13} strokeWidth={2} />
+                  <span>网页兼容</span>
+                </button>
+              )}
+              {runtimeStats.liveViewCount > 0 && (
+                <button
+                  type="button"
+                  className="btn-soft no-drag"
+                  onClick={onHibernateIdle}
+                  title="释放闲置后台网盘网页以降低内存占用"
+                >
+                  <MemoryStick size={13} strokeWidth={2} />
+                  <span>释放内存</span>
+                </button>
+              )}
+            </>
+          ) : (
+            <>
+              <span className="topbar-title">{panMeta.name}</span>
+
+              <span title="仅反映网页的登录标记，下载权限以网盘响应为准" className={`status-chip ${panState.loggedIn ? 'ok' : 'muted'}`}>
+                {panState.loggedIn ? '检测到登录标记' : '登录待确认'}
+              </span>
+
+              <span className={`status-chip ${panState.scriptReady ? 'ok' : 'muted'}`}>
+                {panState.scriptReady ? '脚本就绪' : '等待脚本'}
+              </span>
+
+              {activePanHasNativeDriver && onSetPanDisplayMode && (
+                <button
+                  type="button"
+                  className="btn-soft active no-drag"
+                  onClick={() => onSetPanDisplayMode(panMeta.id, 'native')}
+                  title="切回原生文件台并隐藏网页视图"
+                >
+                  <Sparkles size={12.5} strokeWidth={2.1} />
+                  <span>切回原生</span>
+                </button>
+              )}
+
+              <span className="topbar-sep" aria-hidden="true" />
+
+              <div className="nav-btn-group no-drag">
+                <button
+                  type="button"
+                  className="icon-btn"
+                  onClick={() => handlePanActionClick('back')}
+                  disabled={!panState.canGoBack}
+                  title="后退"
+                  aria-label="后退"
+                >
+                  <ArrowLeft size={14} strokeWidth={2} />
+                </button>
+                <button
+                  type="button"
+                  className="icon-btn"
+                  onClick={() => handlePanActionClick('forward')}
+                  disabled={!panState.canGoForward}
+                  title="前进"
+                  aria-label="前进"
+                >
+                  <ArrowRight size={14} strokeWidth={2} />
+                </button>
+                <button
+                  type="button"
+                  className={`icon-btn${reloadSpin || panState.isLoading ? ' spin' : ''}`}
+                  onClick={handleReload}
+                  title="刷新页面"
+                  aria-label="刷新页面"
+                >
+                  <RotateCw size={13.5} strokeWidth={2} />
+                </button>
+                <button
+                  type="button"
+                  className="icon-btn"
+                  onClick={() => handlePanActionClick('clear-cache')}
+                  title="清除当前网盘缓存并刷新"
+                  aria-label="清除当前网盘缓存"
+                >
+                  <Eraser size={13.5} strokeWidth={2} />
+                </button>
+              </div>
+
+              <button
+                type="button"
+                className="url-pill no-drag"
+                onClick={() => onCopyUrl(currentUrl)}
+                title={`点击复制当前地址：${currentUrl}`}
+              >
+                <Globe size={12} strokeWidth={2} />
+                <span>{formatCompactUrl(currentUrl)}</span>
+              </button>
+            </>
+          )
+        ) : viewMode === 'hub' ? (
           <>
-            <span className="topbar-title">{panMeta.name}</span>
-
-            <span title="仅反映网页的登录标记，下载权限以网盘响应为准" className={`status-chip ${panState.loggedIn ? 'ok' : 'muted'}`}>
-              {panState.loggedIn ? '检测到登录标记' : '登录待确认'}
+            <span className="topbar-title">聚合工作台</span>
+            <span className={`status-chip ${runtimeStats.liveViewCount > 0 ? 'accent' : 'ok'}`}>
+              {runtimeStats.liveViewCount > 0
+                ? `${runtimeStats.liveViewCount}/${runtimeStats.maxCachedViews} 活跃页`
+                : '低占用待机'}
             </span>
-
-            <span className={`status-chip ${panState.scriptReady ? 'ok' : 'muted'}`}>
-              {panState.scriptReady ? '脚本就绪' : '等待脚本'}
+            {runtimeStats.liveViewCount > 0 && (
+              <button
+                type="button"
+                className="btn-soft no-drag"
+                onClick={onHibernateIdle}
+                title="释放闲置后台网盘页面以降低内存占用"
+              >
+                <MemoryStick size={13} strokeWidth={2} />
+                <span>释放闲置内存</span>
+              </button>
+            )}
+          </>
+        ) : viewMode === 'webdav' ? (
+          <>
+            <span className="topbar-title">
+              <HardDrive size={14} strokeWidth={2.1} className="topbar-inline-icon" aria-hidden="true" />
+              {activeWebDavMount?.name ?? 'WebDAV 挂载'}
             </span>
-
+            <span className="status-chip ok">WebDAV 原生</span>
             <span className="topbar-sep" aria-hidden="true" />
-
-            <div className="nav-btn-group no-drag">
-              <button
-                type="button"
-                className="icon-btn"
-                onClick={() => handlePanActionClick('back')}
-                disabled={!panState.canGoBack}
-                title="后退"
-                aria-label="后退"
-              >
-                <ArrowLeft size={14} strokeWidth={2} />
+            {activeWebDavMount && onEditWebDavMount && (
+              <button type="button" className="btn-soft no-drag" onClick={onEditWebDavMount}>
+                <Pencil size={12.5} strokeWidth={2} />
+                <span>编辑挂载</span>
               </button>
-              <button
-                type="button"
-                className="icon-btn"
-                onClick={() => handlePanActionClick('forward')}
-                disabled={!panState.canGoForward}
-                title="前进"
-                aria-label="前进"
-              >
-                <ArrowRight size={14} strokeWidth={2} />
-              </button>
-              <button
-                type="button"
-                className={`icon-btn${reloadSpin || panState.isLoading ? ' spin' : ''}`}
-                onClick={handleReload}
-                title="刷新页面"
-                aria-label="刷新页面"
-              >
-                <RotateCw size={13.5} strokeWidth={2} />
-              </button>
-              <button
-                type="button"
-                className="icon-btn"
-                onClick={() => handlePanActionClick('clear-cache')}
-                title="清除当前网盘缓存并刷新"
-                aria-label="清除当前网盘缓存"
-              >
-                <Eraser size={13.5} strokeWidth={2} />
-              </button>
-            </div>
-
-            <button
-              type="button"
-              className="url-pill no-drag"
-              onClick={() => onCopyUrl(currentUrl)}
-              title={`点击复制当前地址：${currentUrl}`}
-            >
-              <Globe size={12} strokeWidth={2} />
-              <span>{formatCompactUrl(currentUrl)}</span>
+            )}
+            <button type="button" className="btn-soft no-drag" onClick={onOpenHub}>
+              <LayoutGrid size={13} strokeWidth={2} />
+              <span>聚合台</span>
             </button>
           </>
         ) : viewMode === 'downloads' ? (
@@ -175,6 +280,10 @@ export function TopBar({
                 : `共 ${totalDownloadCount} 项任务`}
             </span>
             <span className="topbar-sep" aria-hidden="true" />
+            <button type="button" className="btn-soft" onClick={onOpenHub}>
+              <LayoutGrid size={13} strokeWidth={2} />
+              <span>聚合台</span>
+            </button>
             <button type="button" className="btn-soft" onClick={onReturnToPan}>
               <ArrowLeft size={13} strokeWidth={2.1} />
               <span>打开{panMeta.shortName}</span>
@@ -183,8 +292,12 @@ export function TopBar({
         ) : (
           <>
             <span className="topbar-title">偏好设置</span>
-            <span className="status-chip muted">外观 · 引擎 · 外部下载器</span>
+            <span className="status-chip muted">外观 · 聚合 · 引擎 · 下载器</span>
             <span className="topbar-sep" aria-hidden="true" />
+            <button type="button" className="btn-soft" onClick={onOpenHub}>
+              <LayoutGrid size={13} strokeWidth={2} />
+              <span>聚合台</span>
+            </button>
             <button type="button" className="btn-soft" onClick={onReturnToPan}>
               <ArrowLeft size={13} strokeWidth={2.1} />
               <span>打开{panMeta.shortName}</span>
@@ -198,7 +311,7 @@ export function TopBar({
           <Toast toast={toast} onAction={onToastAction} onDismiss={onDismissToast} />
         </div>
 
-        {viewMode === 'pan' && (
+        {viewMode === 'pan' && !(activePanHasNativeDriver && activePanDisplayMode === 'native') && (
           <button
             type="button"
             className={`btn-soft${scriptMenuOpen ? ' active' : ''}`}
@@ -247,7 +360,7 @@ export function TopBar({
       </div>
     </header>
   );
-}
+});
 
 export interface ScriptMenuPopoverProps {
   panMeta: PanMeta;
@@ -294,8 +407,7 @@ export function ScriptMenuPopover({
           <h3>{panMeta.name} · 脚本菜单</h3>
           <button
             type="button"
-            className="icon-btn"
-            style={{ width: 24, height: 24 }}
+            className="icon-btn compact-xs"
             onClick={onClose}
             aria-label="关闭脚本菜单"
           >

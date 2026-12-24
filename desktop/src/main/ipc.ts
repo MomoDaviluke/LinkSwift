@@ -15,47 +15,79 @@ import {
   type IpcMainInvokeEvent,
   type WebContents
 } from 'electron';
-import { PANS, isHttpUrl } from '../shared/pans';
+import { PANS, getPanByUrl, isHttpUrl } from '../shared/pans';
+import { sanitizeDownloadSourceRef } from '../shared/pan-acceleration';
 import type {
   AppConfig,
   AppConfigPatch,
   AppVersionInfo,
   CommandFormat,
+  DownloadStatus,
   DownloadTaskSnapshot,
   DownloadTelemetryPayload,
   EnqueueDownloadInput,
   ExternalPushRequest,
   ExternalPushTarget,
+  NativeDownloadBatchResult,
+  NativeFileEntry,
+  NativeListDirOptions,
   PanBounds,
   PanId,
   PanNavAction,
+  ResourceLedgerUpsertInput,
   ToastMessage,
   UpdateTaskUrlInput,
+  WebDavMountInput,
   WindowControlAction
 } from '../shared/types';
+import {
+  redactSensitiveHeaders,
+  scrubUrlSecrets,
+  stripSensitiveQueryParams,
+  type ClipboardWatcher
+} from './clipboard-watcher';
 import type { DownloadLog } from './download/download-log';
 import type { IDownloadEngine } from './download/engine-interface';
+import type { AuthWindowManager } from './drivers/auth-window';
+import type { DriverRegistry } from './drivers/registry';
+import { DriverError } from './drivers/types';
+import { testWebDavConnection, type WebDavFetch } from './drivers/webdav-driver';
 import type { ExternalPusher } from './external';
-import type { GmXhrRequestPayload, GmXhrService } from './pan/gm-xhr';
+import { mergeCookieHeaders, type GmXhrRequestPayload, type GmXhrService } from './pan/gm-xhr';
+import { resolveLanzouDirectLink, resolveLanzouShare } from './pan/lanzou-resolver';
+import type { LinkRefreshEvent } from './pan/link-refresh';
+import { PanTaskEventRouter, shouldReleasePanTaskOwner } from './pan/pan-task-events';
+import { sanitizeExtractCode } from './pan/share-autofill';
 import type { PanViewManager } from './pan/view-manager';
-import { validateLocalPath } from './security-guards';
+import { validateLocalPath, validatePanShareUrl } from './security-guards';
 import type { ConfigStore } from './store/config-store';
 import type { GMStore } from './store/gm-store';
+import type { ResourceLedgerStore } from './store/resource-ledger';
+import { normalizeWebDavBaseUrl, type WebDavMountStore } from './store/webdav-store';
 
 export interface RegisterIpcDeps {
   mainWindow: BrowserWindow;
   configStore: ConfigStore;
   gmStore: GMStore;
+  resourceLedgerStore: ResourceLedgerStore;
+  clipboardWatcher: ClipboardWatcher;
   downloadManager: IDownloadEngine;
   downloadLog?: DownloadLog;
   externalPusher: ExternalPusher;
   viewManager: PanViewManager;
   gmXhrService: GmXhrService;
+  driverRegistry: DriverRegistry;
+  webdavMountStore: WebDavMountStore;
+  authWindowManager: AuthWindowManager;
+  onWebDavMountsChanged?: () => void;
+  webDavFetch?: WebDavFetch;
   sendToast: (toast: ToastMessage) => void;
+  onConfigUpdated?: (next: AppConfig) => void;
 }
 
 export interface IpcBridgeHandle {
   broadcastTelemetry(payload: DownloadTelemetryPayload): void;
+  notifyLinkRefresh(event: LinkRefreshEvent): void;
   dispose(): void;
 }
 
@@ -74,8 +106,290 @@ const VALID_PAN_ACTIONS = new Set<PanNavAction>(['back', 'forward', 'reload', 'c
 const VALID_WINDOW_ACTIONS = new Set<WindowControlAction>(['minimize', 'maximize', 'close']);
 const VALID_EXTERNAL_TARGETS = new Set<ExternalPushTarget>(['aria2', 'idm', 'bitcomet', 'abdm']);
 const VALID_COMMAND_FORMATS = new Set<CommandFormat>(['curl', 'aria2c', 'bitcomet']);
-const TERMINAL_DOWNLOAD_STATUSES = new Set(['completed', 'error', 'canceled', 'expired']);
+const VALID_LEDGER_STATUSES = new Set<DownloadStatus | 'saved'>([
+  'queued',
+  'probing',
+  'downloading',
+  'paused',
+  'merging',
+  'completed',
+  'error',
+  'expired',
+  'canceled',
+  'saved'
+]);
 const MAX_MIRROR_URLS = 16;
+export function redactSnapshotForIpc(snapshot: DownloadTaskSnapshot): DownloadTaskSnapshot {
+  const { headers, changed: headersChanged } = redactSensitiveHeaders(snapshot.headers);
+  const scrubbedUrl = scrubUrlSecrets(snapshot.url);
+  const urlChanged = scrubbedUrl !== snapshot.url;
+  const scrubbedFinalUrl =
+    snapshot.finalUrl !== undefined ? scrubUrlSecrets(snapshot.finalUrl) : undefined;
+  const finalUrlChanged = scrubbedFinalUrl !== snapshot.finalUrl;
+  let mirrorUrlsChanged = false;
+  const scrubbedMirrorUrls = snapshot.mirrorUrls?.map((mirrorUrl) => {
+    const scrubbed = scrubUrlSecrets(mirrorUrl);
+    if (scrubbed !== mirrorUrl) mirrorUrlsChanged = true;
+    return scrubbed;
+  });
+
+  if (!headersChanged && !urlChanged && !finalUrlChanged && !mirrorUrlsChanged) {
+    return snapshot;
+  }
+  return {
+    ...snapshot,
+    ...(urlChanged ? { url: scrubbedUrl } : {}),
+    ...(finalUrlChanged ? { finalUrl: scrubbedFinalUrl } : {}),
+    ...(mirrorUrlsChanged ? { mirrorUrls: scrubbedMirrorUrls } : {}),
+    ...(headersChanged ? { headers } : {})
+  };
+}
+
+export function redactTelemetryForIpc(
+  payload: DownloadTelemetryPayload
+): DownloadTelemetryPayload {
+  return {
+    ...payload,
+    tasks: payload.tasks.map(redactSnapshotForIpc)
+  };
+}
+const MAX_DRIVER_ID_LENGTH = 128;
+const MAX_MOUNT_ID_LENGTH = 64;
+const MAX_LIST_PATH_LENGTH = 1024;
+const MAX_DIR_ID_LENGTH = 128;
+const MAX_QUERY_LENGTH = 256;
+const MAX_SHARE_URL_LENGTH = 2048;
+const MAX_SHARE_PASSWORD_LENGTH = 32;
+const MAX_DOWNLOAD_ENTRIES = 100;
+const MAX_ENTRY_FIELD_LENGTH = 2048;
+const MAX_MIME_TYPE_LENGTH = 256;
+const VALID_ORDER_BY = new Set<'name' | 'time' | 'size'>(['name', 'time', 'size']);
+const VALID_ORDER_DIR = new Set<'asc' | 'desc'>(['asc', 'desc']);
+
+const CONTROL_CHARS_RE = /[\x00-\x1f\x7f]/;
+
+function validateDriverId(raw: unknown): string {
+  if (typeof raw !== 'string') {
+    throw new Error('无效的驱动标识');
+  }
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.length > MAX_DRIVER_ID_LENGTH || CONTROL_CHARS_RE.test(trimmed)) {
+    throw new Error('无效的驱动标识');
+  }
+  return trimmed;
+}
+
+function validateMountId(raw: unknown): string {
+  if (typeof raw !== 'string') {
+    throw new Error('无效的挂载标识');
+  }
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.length > MAX_MOUNT_ID_LENGTH || CONTROL_CHARS_RE.test(trimmed)) {
+    throw new Error('无效的挂载标识');
+  }
+  return trimmed;
+}
+
+function sanitizeSafeDriverErrorMessage(err: unknown, fallback: string): string {
+  if (err instanceof DriverError && err.message.trim()) {
+    return err.message;
+  }
+  return fallback;
+}
+
+function sanitizeListDirOptions(raw: unknown): NativeListDirOptions {
+  if (raw === undefined || raw === null) {
+    return {};
+  }
+  if (!isPlainRecord(raw)) {
+    throw new Error('目录查询参数无效');
+  }
+  const options: NativeListDirOptions = {};
+  if (raw.path !== undefined) {
+    if (
+      typeof raw.path !== 'string' ||
+      raw.path.length > MAX_LIST_PATH_LENGTH ||
+      CONTROL_CHARS_RE.test(raw.path)
+    ) {
+      throw new Error('目录路径参数无效');
+    }
+    options.path = raw.path;
+  }
+  if (raw.dirId !== undefined) {
+    if (
+      typeof raw.dirId !== 'string' ||
+      raw.dirId.length > MAX_DIR_ID_LENGTH ||
+      CONTROL_CHARS_RE.test(raw.dirId)
+    ) {
+      throw new Error('目录标识参数无效');
+    }
+    options.dirId = raw.dirId;
+  }
+  if (raw.page !== undefined) {
+    if (typeof raw.page !== 'number' || !Number.isFinite(raw.page) || raw.page < 1) {
+      throw new Error('页码参数无效');
+    }
+    options.page = Math.floor(raw.page);
+  }
+  if (raw.pageSize !== undefined) {
+    if (typeof raw.pageSize !== 'number' || !Number.isFinite(raw.pageSize) || raw.pageSize < 1) {
+      throw new Error('分页大小参数无效');
+    }
+    options.pageSize = Math.min(200, Math.max(1, Math.floor(raw.pageSize)));
+  }
+  if (raw.orderBy !== undefined) {
+    if (
+      typeof raw.orderBy !== 'string' ||
+      !VALID_ORDER_BY.has(raw.orderBy as 'name' | 'time' | 'size')
+    ) {
+      throw new Error('排序字段参数无效');
+    }
+    options.orderBy = raw.orderBy as 'name' | 'time' | 'size';
+  }
+  if (raw.orderDir !== undefined) {
+    if (typeof raw.orderDir !== 'string' || !VALID_ORDER_DIR.has(raw.orderDir as 'asc' | 'desc')) {
+      throw new Error('排序方向参数无效');
+    }
+    options.orderDir = raw.orderDir as 'asc' | 'desc';
+  }
+  if (raw.query !== undefined) {
+    if (
+      typeof raw.query !== 'string' ||
+      raw.query.length > MAX_QUERY_LENGTH ||
+      CONTROL_CHARS_RE.test(raw.query)
+    ) {
+      throw new Error('搜索关键词参数无效');
+    }
+    options.query = raw.query.trim();
+  }
+  return options;
+}
+
+function validateNativeFileEntry(raw: unknown, expectedDriverId: string): NativeFileEntry {
+  if (!isPlainRecord(raw)) {
+    throw new Error('文件条目格式无效');
+  }
+  if (
+    typeof raw.id !== 'string' ||
+    !raw.id.trim() ||
+    raw.id.length > MAX_ENTRY_FIELD_LENGTH ||
+    CONTROL_CHARS_RE.test(raw.id)
+  ) {
+    throw new Error('文件标识无效');
+  }
+  if (
+    typeof raw.name !== 'string' ||
+    !raw.name.trim() ||
+    raw.name.length > MAX_ENTRY_FIELD_LENGTH ||
+    CONTROL_CHARS_RE.test(raw.name)
+  ) {
+    throw new Error('文件名无效');
+  }
+  if (
+    typeof raw.path !== 'string' ||
+    !raw.path.trim() ||
+    raw.path.length > MAX_ENTRY_FIELD_LENGTH ||
+    CONTROL_CHARS_RE.test(raw.path)
+  ) {
+    throw new Error('文件路径无效');
+  }
+  if (typeof raw.isDir !== 'boolean') {
+    throw new Error('文件类型标识无效');
+  }
+  if (raw.driverId !== undefined && raw.driverId !== expectedDriverId) {
+    throw new Error('文件条目与当前驱动不匹配');
+  }
+  const sizeBytes =
+    typeof raw.sizeBytes === 'number' && Number.isFinite(raw.sizeBytes) && raw.sizeBytes >= 0
+      ? Math.floor(raw.sizeBytes)
+      : 0;
+  const updatedAt =
+    typeof raw.updatedAt === 'number' && Number.isFinite(raw.updatedAt) && raw.updatedAt >= 0
+      ? Math.floor(raw.updatedAt)
+      : 0;
+
+  const entry: NativeFileEntry = {
+    id: raw.id.trim(),
+    name: raw.name.trim(),
+    path: raw.path.trim(),
+    isDir: raw.isDir,
+    sizeBytes,
+    updatedAt,
+    driverId: expectedDriverId
+  };
+
+  if (
+    typeof raw.mimeType === 'string' &&
+    raw.mimeType.length <= MAX_MIME_TYPE_LENGTH &&
+    !CONTROL_CHARS_RE.test(raw.mimeType)
+  ) {
+    entry.mimeType = raw.mimeType;
+  }
+  if (
+    typeof raw.parentId === 'string' &&
+    raw.parentId.length <= MAX_DIR_ID_LENGTH &&
+    !CONTROL_CHARS_RE.test(raw.parentId)
+  ) {
+    entry.parentId = raw.parentId;
+  }
+  if (isValidPanId(raw.panId)) {
+    entry.panId = raw.panId;
+  }
+
+  return entry;
+}
+
+function sanitizeWebDavMountInput(raw: unknown): WebDavMountInput {
+  if (!isPlainRecord(raw)) {
+    throw new Error('WebDAV 挂载配置格式无效');
+  }
+  const input: WebDavMountInput = {
+    name: typeof raw.name === 'string' ? raw.name : '',
+    baseUrl: typeof raw.baseUrl === 'string' ? raw.baseUrl : ''
+  };
+  if (raw.id !== undefined) {
+    input.id = typeof raw.id === 'string' ? raw.id : '';
+  }
+  if (raw.username !== undefined) {
+    input.username = typeof raw.username === 'string' ? raw.username : '';
+  }
+  if (raw.password !== undefined) {
+    input.password = typeof raw.password === 'string' ? raw.password : '';
+  }
+  if (raw.keepExistingPassword !== undefined) {
+    input.keepExistingPassword = raw.keepExistingPassword === true;
+  }
+  if (raw.rootPath !== undefined) {
+    input.rootPath = typeof raw.rootPath === 'string' ? raw.rootPath : '';
+  }
+  if (raw.accentColor !== undefined) {
+    input.accentColor = typeof raw.accentColor === 'string' ? raw.accentColor : '';
+  }
+  return input;
+}
+
+function validateSafeHttpUrl(rawUrl: unknown): string | null {
+  if (typeof rawUrl !== 'string') {
+    return null;
+  }
+  const trimmed = rawUrl.trim();
+  if (!trimmed || CONTROL_CHARS_RE.test(trimmed)) {
+    return null;
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return null;
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    return null;
+  }
+  if (parsed.username || parsed.password) {
+    return null;
+  }
+  return parsed.toString();
+}
 
 function isValidPanId(value: unknown): value is PanId {
   return typeof value === 'string' && VALID_PAN_IDS.has(value as PanId);
@@ -157,18 +471,73 @@ export function registerIpcHandlers(deps: RegisterIpcDeps): IpcBridgeHandle {
     mainWindow,
     configStore,
     gmStore,
+    resourceLedgerStore,
+    clipboardWatcher,
     downloadManager,
     downloadLog,
     externalPusher,
     viewManager,
     gmXhrService,
-    sendToast
+    driverRegistry,
+    webdavMountStore,
+    authWindowManager,
+    onWebDavMountsChanged,
+    webDavFetch,
+    sendToast,
+    onConfigUpdated
   } = deps;
 
   // Track which pan WebContents enqueued which taskId so progress & cancel stay strictly scoped.
-  const panTaskOwners = new Map<string, PanTaskOwner>();
+  const panTasks = new PanTaskEventRouter<PanTaskOwner>();
   // Track which WebContents owns each active XHR requestId with an invocation-unique token.
   const xhrOwners = new Map<string, XhrOwnerRecord>();
+  let deferredTelemetrySync = false;
+
+  const isMainWindowSuspended = (): boolean => {
+    if (mainWindow.isDestroyed() || mainWindow.webContents.isDestroyed()) {
+      return false;
+    }
+    if (mainWindow.webContents.isOffscreen()) {
+      return false;
+    }
+    return mainWindow.isMinimized() || !mainWindow.isVisible();
+  };
+
+  const syncWindowTelemetry = (): void => {
+    if (!deferredTelemetrySync || mainWindow.isDestroyed() || mainWindow.webContents.isDestroyed()) {
+      return;
+    }
+    if (isMainWindowSuspended()) {
+      return;
+    }
+    deferredTelemetrySync = false;
+    const tasks = downloadManager.list();
+    let totalSpeedBps = 0;
+    let activeCount = 0;
+    for (const task of tasks) {
+      if (
+        task.status === 'queued' ||
+        task.status === 'probing' ||
+        task.status === 'downloading' ||
+        task.status === 'merging'
+      ) {
+        activeCount += 1;
+        totalSpeedBps += task.speedBps || 0;
+      }
+    }
+    mainWindow.webContents.send(
+      'download:telemetry',
+      redactTelemetryForIpc({
+        tasks,
+        totalSpeedBps,
+        activeCount,
+        timestamp: Date.now()
+      })
+    );
+  };
+
+  mainWindow.on('show', syncWindowTelemetry);
+  mainWindow.on('restore', syncWindowTelemetry);
 
   const registeredHandles: string[] = [];
   const registeredListeners: Array<{
@@ -212,6 +581,19 @@ export function registerIpcHandlers(deps: RegisterIpcDeps): IpcBridgeHandle {
     }
 
     return false;
+  }
+
+  function scopeGmSnapshotForSender(
+    sender: WebContents,
+    snapshot: Record<string, unknown>
+  ): Record<string, unknown> {
+    const senderPanId = viewManager.resolvePanIdForSender(sender);
+    if (senderPanId === 'baidu' || !('baidu_access_token' in snapshot)) {
+      return snapshot;
+    }
+    const copy = { ...snapshot };
+    delete copy.baidu_access_token;
+    return copy;
   }
 
   function handleMain<T>(
@@ -264,8 +646,12 @@ export function registerIpcHandlers(deps: RegisterIpcDeps): IpcBridgeHandle {
       defaultThreads: updated.defaultThreads,
       maxConcurrentTasks: updated.maxConcurrentTasks,
       speedLimitBps: updated.speedLimitBps,
-      adaptiveConcurrency: updated.adaptiveConcurrency
+      adaptiveConcurrency: updated.adaptiveConcurrency,
+      archiveByPan: updated.archiveByPan
     });
+    viewManager.setIdleTimeoutMinutes(updated.viewIdleTimeoutMinutes);
+    clipboardWatcher.setEnabled(updated.clipboardWatch);
+    onConfigUpdated?.(updated);
     return updated;
   });
 
@@ -309,15 +695,18 @@ export function registerIpcHandlers(deps: RegisterIpcDeps): IpcBridgeHandle {
   });
 
   handleMain('app:open-external', async (_event, rawUrl) => {
-    if (typeof rawUrl !== 'string' || !isHttpUrl(rawUrl)) {
+    const safeUrl = validateSafeHttpUrl(rawUrl);
+    if (!safeUrl) {
       return false;
     }
-    await shell.openExternal(rawUrl);
+    await shell.openExternal(safeUrl);
     return true;
   });
 
   handleMain('app:copy-text', (_event, text) => {
-    clipboard.writeText(typeof text === 'string' ? text : String(text ?? ''));
+    const value = typeof text === 'string' ? text : String(text ?? '');
+    clipboardWatcher.ignoreText(value);
+    clipboard.writeText(value);
     return true;
   });
 
@@ -367,10 +756,11 @@ export function registerIpcHandlers(deps: RegisterIpcDeps): IpcBridgeHandle {
     if (!isValidPanId(rawPanId)) {
       throw new Error(`Invalid panId: ${String(rawPanId)}`);
     }
-    if (typeof rawUrl !== 'string' || !isHttpUrl(rawUrl)) {
-      throw new Error('Only http:// and https:// URLs are allowed');
+    const safeUrl = validateSafeHttpUrl(rawUrl);
+    if (!safeUrl) {
+      throw new Error('Only http:// and https:// URLs without credentials or control characters are allowed');
     }
-    return viewManager.navigate(rawPanId, rawUrl);
+    return viewManager.navigate(rawPanId, safeUrl);
   });
 
   handleMain('pan:action', (_event, rawPanId, rawAction) => {
@@ -412,23 +802,297 @@ export function registerIpcHandlers(deps: RegisterIpcDeps): IpcBridgeHandle {
 
   handleMain('pan:get-states', () => viewManager.getStates());
 
-  handleMain('pan:open-share', (_event, rawPanId, rawUrl) => {
+  handleMain('pan:open-share', async (_event, rawPanId, rawUrl, rawExtractCode) => {
     if (!isValidPanId(rawPanId)) {
       throw new Error(`Invalid panId: ${String(rawPanId)}`);
     }
-    if (typeof rawUrl !== 'string' || !isHttpUrl(rawUrl)) {
-      throw new Error('Only http:// and https:// URLs are allowed');
+    const validUrl = validatePanShareUrl(rawPanId, rawUrl);
+    if (!validUrl) {
+      throw new Error(`Only valid ${rawPanId} http(s) share URLs without credentials are allowed`);
     }
-    return viewManager.openShare(rawPanId, rawUrl);
+    const extractCode = sanitizeExtractCode(
+      typeof rawExtractCode === 'string' ? rawExtractCode : undefined
+    ) ?? undefined;
+    const state = await viewManager.openShare(rawPanId, validUrl, extractCode);
+    const safeUrl = stripSensitiveQueryParams(validUrl);
+    if (safeUrl) {
+      void resourceLedgerStore
+        .upsert({
+          url: safeUrl,
+          panId: rawPanId,
+          ...(extractCode ? { extractCode } : {}),
+          status: 'saved'
+        })
+        .catch(() => undefined);
+    }
+    return state;
+  });
+
+  handleMain('pan:hibernate-idle', () => viewManager.hibernateAll({ keepActive: true }));
+
+  handleMain('pan:get-runtime-stats', () => viewManager.getRuntimeStats());
+
+  handleMain('pan:resolve-lanzou', (_event, rawUrl, rawPassword) => {
+    if (typeof rawUrl !== 'string' || !isHttpUrl(rawUrl) || getPanByUrl(rawUrl)?.id !== 'lanzou') {
+      throw new Error('Only valid Lanzou Cloud share URLs are allowed');
+    }
+    const password = typeof rawPassword === 'string' ? rawPassword : undefined;
+    return resolveLanzouShare(rawUrl, password);
+  });
+
+  handleMain('pan:resolve-lanzou-file', (_event, rawUrl, rawPassword) => {
+    if (typeof rawUrl !== 'string' || !isHttpUrl(rawUrl) || getPanByUrl(rawUrl)?.id !== 'lanzou') {
+      throw new Error('Only valid Lanzou Cloud share URLs are allowed');
+    }
+    const password = typeof rawPassword === 'string' ? rawPassword : undefined;
+    return resolveLanzouDirectLink(rawUrl, password);
+  });
+
+  // ==================== Native Driver Channels (Main Shell Only) ====================
+
+  handleMain('driver:list', () => driverRegistry.listSummaries());
+
+  handleMain('driver:auth-status', async (_event, rawDriverId) => {
+    const driverId = validateDriverId(rawDriverId);
+    const driver = driverRegistry.get(driverId);
+    if (!driver) {
+      if (isValidPanId(driverId)) {
+        return { authenticated: false, mode: 'compat-web' as const };
+      }
+      throw new Error('未找到对应的网盘驱动');
+    }
+    try {
+      return await driver.getAuthStatus();
+    } catch (err) {
+      throw new Error(sanitizeSafeDriverErrorMessage(err, '获取登录状态失败'));
+    }
+  });
+
+  handleMain('driver:authenticate', async (_event, rawPanId, rawForce) => {
+    if (!isValidPanId(rawPanId)) {
+      throw new Error('无效的网盘标识');
+    }
+    const driver = driverRegistry.get(rawPanId);
+    if (!driver || driver.capabilities.authKind === 'none') {
+      throw new Error('当前网盘暂不支持原生授权登录');
+    }
+    const force = rawForce === true;
+    try {
+      if (force && driver.logout) {
+        await driver.logout().catch(() => false);
+      }
+      return await authWindowManager.authenticate(rawPanId, { force });
+    } catch (err) {
+      throw new Error(sanitizeSafeDriverErrorMessage(err, '打开登录授权窗口失败'));
+    }
+  });
+
+  handleMain('driver:logout', async (_event, rawDriverId) => {
+    const driverId = validateDriverId(rawDriverId);
+    const driver = driverRegistry.get(driverId);
+    if (!driver?.logout) {
+      return false;
+    }
+    try {
+      return Boolean(await driver.logout());
+    } catch (err) {
+      throw new Error(sanitizeSafeDriverErrorMessage(err, '退出登录失败'));
+    }
+  });
+
+  handleMain('driver:list-dir', async (_event, rawDriverId, rawOptions) => {
+    const driverId = validateDriverId(rawDriverId);
+    const options = sanitizeListDirOptions(rawOptions);
+    const driver = driverRegistry.get(driverId);
+    if (!driver) {
+      throw new Error('未找到对应的网盘驱动');
+    }
+    try {
+      return await driver.listDir(options);
+    } catch (err) {
+      throw new Error(sanitizeSafeDriverErrorMessage(err, '读取目录失败，请稍后重试'));
+    }
+  });
+
+  handleMain('driver:resolve-share', async (_event, rawDriverId, rawUrl, rawPassword) => {
+    const driverId = validateDriverId(rawDriverId);
+    if (typeof rawUrl !== 'string' || rawUrl.trim().length > MAX_SHARE_URL_LENGTH) {
+      throw new Error('分享链接无效');
+    }
+    const safeUrl = validateSafeHttpUrl(rawUrl);
+    if (!safeUrl) {
+      throw new Error('分享链接无效');
+    }
+    let password: string | undefined;
+    if (rawPassword !== undefined && rawPassword !== null) {
+      if (
+        typeof rawPassword !== 'string' ||
+        rawPassword.length > MAX_SHARE_PASSWORD_LENGTH ||
+        CONTROL_CHARS_RE.test(rawPassword)
+      ) {
+        throw new Error('提取密码格式无效');
+      }
+      password = rawPassword;
+    }
+    const driver = driverRegistry.get(driverId);
+    if (!driver?.resolveShare) {
+      throw new Error('当前驱动不支持分享链接解析');
+    }
+    try {
+      return await driver.resolveShare(safeUrl, password);
+    } catch (err) {
+      throw new Error(sanitizeSafeDriverErrorMessage(err, '分享链接解析失败，请稍后重试'));
+    }
+  });
+
+  handleMain(
+    'driver:download-entries',
+    async (_event, rawDriverId, rawEntries): Promise<NativeDownloadBatchResult> => {
+      const driverId = validateDriverId(rawDriverId);
+      const driver = driverRegistry.get(driverId);
+      if (!driver) {
+        throw new Error('未找到对应的网盘驱动');
+      }
+      if (
+        !Array.isArray(rawEntries) ||
+        rawEntries.length < 1 ||
+        rawEntries.length > MAX_DOWNLOAD_ENTRIES
+      ) {
+        throw new Error(`请选择 1 到 ${MAX_DOWNLOAD_ENTRIES} 个文件`);
+      }
+
+      const entries = rawEntries.map((item) => validateNativeFileEntry(item, driverId));
+      let enqueued = 0;
+      const failed: Array<{ name: string; error: string }> = [];
+
+      for (const entry of entries) {
+        if (entry.isDir) continue;
+        try {
+          const link = await driver.getDownloadLink(entry);
+          const safeUrl = validateSafeHttpUrl(link.url);
+          if (!safeUrl) {
+            failed.push({ name: entry.name, error: '下载直链安全校验未通过' });
+            continue;
+          }
+          const resolvedPanId = link.panId ?? driver.panId;
+          const sanitizedSourceRef = sanitizeDownloadSourceRef(link.sourceRef, resolvedPanId);
+          const safeHeaders = pickStringHeaders(link.headers);
+          let safeMirrorUrls: string[] | undefined;
+          if (Array.isArray(link.mirrorUrls) && link.mirrorUrls.length > 0) {
+            const seen = new Set<string>();
+            const filtered: string[] = [];
+            for (const candidate of link.mirrorUrls) {
+              const validMirror = validateSafeHttpUrl(candidate);
+              if (!validMirror || seen.has(validMirror)) continue;
+              seen.add(validMirror);
+              if (filtered.length < MAX_MIRROR_URLS) {
+                filtered.push(validMirror);
+              }
+            }
+            if (filtered.length > 0) {
+              safeMirrorUrls = filtered;
+            }
+          }
+          await downloadManager.enqueue({
+            url: safeUrl,
+            filename: link.filename || entry.name,
+            ...(typeof link.sizeBytes === 'number' &&
+            Number.isFinite(link.sizeBytes) &&
+            link.sizeBytes > 0
+              ? { size: link.sizeBytes }
+              : {}),
+            ...(safeHeaders && Object.keys(safeHeaders).length > 0
+              ? { headers: safeHeaders }
+              : {}),
+            ...(safeMirrorUrls ? { mirrorUrls: safeMirrorUrls } : {}),
+            ...(resolvedPanId ? { panId: resolvedPanId } : {}),
+            ...(sanitizedSourceRef ? { sourceRef: sanitizedSourceRef } : {})
+          });
+          enqueued += 1;
+        } catch (err) {
+          failed.push({
+            name: entry.name,
+            error: sanitizeSafeDriverErrorMessage(err, '获取下载链接失败')
+          });
+        }
+      }
+
+      return { enqueued, failed };
+    }
+  );
+
+  // ==================== WebDAV Mount Channels (Main Shell Only) ====================
+
+  handleMain('webdav:list-mounts', () => webdavMountStore.listPublic());
+
+  handleMain('webdav:upsert-mount', async (_event, rawInput) => {
+    const input = sanitizeWebDavMountInput(rawInput);
+    const saved = await webdavMountStore.upsert(input);
+    onWebDavMountsChanged?.();
+    return saved;
+  });
+
+  handleMain('webdav:remove-mount', async (_event, rawId) => {
+    const id = validateMountId(rawId);
+    const removed = await webdavMountStore.remove(id);
+    if (removed) {
+      onWebDavMountsChanged?.();
+    }
+    return removed;
+  });
+
+  handleMain('webdav:test-mount', async (_event, rawInput) => {
+    if (!isPlainRecord(rawInput)) {
+      return { ok: false, message: 'WebDAV 配置格式无效' };
+    }
+    const baseUrl = typeof rawInput.baseUrl === 'string' ? rawInput.baseUrl : '';
+    const rootPath = typeof rawInput.rootPath === 'string' ? rawInput.rootPath : undefined;
+    let username = typeof rawInput.username === 'string' ? rawInput.username : '';
+    let password = typeof rawInput.password === 'string' ? rawInput.password : '';
+
+    if (rawInput.keepExistingPassword === true) {
+      const id = typeof rawInput.id === 'string' ? rawInput.id.trim() : '';
+      if (!id) {
+        return { ok: false, message: '未找到可复用的挂载凭据，请输入密码' };
+      }
+      const creds = webdavMountStore.getCredentials(id);
+      if (!creds) {
+        return { ok: false, message: '原挂载点不存在，无法复用已保存密码' };
+      }
+      let targetOrigin: string;
+      let storedOrigin: string;
+      try {
+        targetOrigin = new URL(normalizeWebDavBaseUrl(baseUrl)).origin;
+        storedOrigin = new URL(creds.mount.baseUrl).origin;
+      } catch (err) {
+        return {
+          ok: false,
+          message: err instanceof Error ? err.message : 'WebDAV 地址格式无效'
+        };
+      }
+      if (targetOrigin !== storedOrigin) {
+        return { ok: false, message: '服务器地址已变更，请重新输入密码后再测试连接' };
+      }
+      password = creds.password;
+      if (rawInput.username === undefined) {
+        username = creds.mount.username;
+      }
+    }
+
+    return testWebDavConnection({ baseUrl, rootPath, username, password }, webDavFetch);
   });
 
   // ==================== Download Channels (Main Shell Only) ====================
 
-  handleMain('download:enqueue', (_event, rawInput) => {
+  handleMain('download:enqueue', async (_event, rawInput) => {
     if (!isPlainRecord(rawInput) || typeof rawInput.url !== 'string' || !isHttpUrl(rawInput.url)) {
       throw new Error('Invalid download input: valid http(s) url required');
     }
     const mirrorUrls = parseMirrorUrls(rawInput.mirrorUrls);
+    const sourceRef = sanitizeDownloadSourceRef(
+      rawInput.sourceRef,
+      isValidPanId(rawInput.panId) ? rawInput.panId : undefined
+    );
     const input: EnqueueDownloadInput = {
       url: rawInput.url,
       ...(mirrorUrls !== undefined ? { mirrorUrls } : {}),
@@ -441,11 +1105,12 @@ export function registerIpcHandlers(deps: RegisterIpcDeps): IpcBridgeHandle {
         ? { headers: pickStringHeaders(rawInput.headers) }
         : {}),
       ...(isValidPanId(rawInput.panId) ? { panId: rawInput.panId } : {}),
+      ...(sourceRef !== undefined ? { sourceRef } : {}),
       ...(typeof rawInput.threads === 'number' && Number.isFinite(rawInput.threads)
         ? { threads: rawInput.threads }
         : {})
     };
-    return downloadManager.enqueue(input);
+    return redactSnapshotForIpc(await downloadManager.enqueue(input));
   });
 
   handleMain('download:pause', (_event, id) => downloadManager.pause(String(id ?? '')));
@@ -454,7 +1119,7 @@ export function registerIpcHandlers(deps: RegisterIpcDeps): IpcBridgeHandle {
 
   handleMain('download:retry', (_event, id) => downloadManager.retry(String(id ?? '')));
 
-  handleMain('download:update-url', (_event, rawInput) => {
+  handleMain('download:update-url', async (_event, rawInput) => {
     if (
       !isPlainRecord(rawInput) ||
       typeof rawInput.id !== 'string' ||
@@ -471,7 +1136,8 @@ export function registerIpcHandlers(deps: RegisterIpcDeps): IpcBridgeHandle {
       ...(mirrorUrls !== undefined ? { mirrorUrls } : {}),
       ...(headers !== undefined ? { headers } : {})
     };
-    return downloadManager.updateUrlAndResume(input);
+    const updated = await downloadManager.updateUrlAndResume(input);
+    return updated ? redactSnapshotForIpc(updated) : null;
   });
 
   handleMain('download:cancel', (_event, id) => downloadManager.cancel(String(id ?? '')));
@@ -480,9 +1146,100 @@ export function registerIpcHandlers(deps: RegisterIpcDeps): IpcBridgeHandle {
     downloadManager.remove(String(id ?? ''), Boolean(deleteFile))
   );
 
-  handleMain('download:list', () => downloadManager.list());
+  handleMain('download:list', () => downloadManager.list().map(redactSnapshotForIpc));
 
   handleMain('download:clear-completed', () => downloadManager.clearCompleted());
+
+  handleMain('download:pause-all', () => downloadManager.pauseAll());
+
+  handleMain('download:resume-all', () => downloadManager.resumeAll());
+
+  // ==================== Clipboard & Ledger Channels (Main Shell Only) ====================
+
+  handleMain('clipboard:check-now', () => clipboardWatcher.checkNow(true));
+
+  handleMain('clipboard:dismiss', (_event, rawText, rawMuteMs) => {
+    if (typeof rawText === 'string' && rawText.length > 0) {
+      clipboardWatcher.ignoreText(rawText);
+    }
+    if (typeof rawMuteMs === 'number' && Number.isFinite(rawMuteMs) && rawMuteMs > 0) {
+      clipboardWatcher.pauseFor(rawMuteMs);
+    }
+  });
+
+  handleMain('ledger:list', () => resourceLedgerStore.list());
+
+  handleMain('ledger:upsert', async (_event, rawInput) => {
+    if (!isPlainRecord(rawInput) || typeof rawInput.url !== 'string' || !isHttpUrl(rawInput.url)) {
+      return null;
+    }
+    const safeUrl = stripSensitiveQueryParams(rawInput.url);
+    if (!safeUrl) {
+      return null;
+    }
+
+    let localPath: string | undefined;
+    if (rawInput.localPath !== undefined && rawInput.localPath !== null) {
+      if (typeof rawInput.localPath !== 'string') {
+        return null;
+      }
+      if (rawInput.localPath.trim().length > 0) {
+        const validated = validateLocalPath(rawInput.localPath);
+        if (!validated || !isAllowedLocalPath(validated)) {
+          return null;
+        }
+        localPath = validated;
+      }
+    }
+
+    const status =
+      typeof rawInput.status === 'string' &&
+      VALID_LEDGER_STATUSES.has(rawInput.status as DownloadStatus | 'saved')
+        ? (rawInput.status as DownloadStatus | 'saved')
+        : undefined;
+
+    const tags = Array.isArray(rawInput.tags)
+      ? rawInput.tags.filter((tag): tag is string => typeof tag === 'string')
+      : undefined;
+
+    const input: ResourceLedgerUpsertInput = {
+      url: safeUrl,
+      ...(typeof rawInput.title === 'string' ? { title: rawInput.title } : {}),
+      ...(isValidPanId(rawInput.panId) ? { panId: rawInput.panId } : {}),
+      ...(typeof rawInput.extractCode === 'string' ? { extractCode: rawInput.extractCode } : {}),
+      ...(localPath ? { localPath } : {}),
+      ...(typeof rawInput.sizeBytes === 'number' &&
+      Number.isFinite(rawInput.sizeBytes) &&
+      rawInput.sizeBytes >= 0
+        ? { sizeBytes: rawInput.sizeBytes }
+        : {}),
+      ...(status ? { status } : {}),
+      ...(typeof rawInput.pinned === 'boolean' ? { pinned: rawInput.pinned } : {}),
+      ...(tags ? { tags } : {})
+    };
+
+    try {
+      return await resourceLedgerStore.upsert(input);
+    } catch {
+      return null;
+    }
+  });
+
+  handleMain('ledger:toggle-pin', (_event, rawId) => {
+    if (typeof rawId !== 'string' || !rawId.trim()) {
+      return null;
+    }
+    return resourceLedgerStore.togglePin(rawId);
+  });
+
+  handleMain('ledger:remove', (_event, rawId) => {
+    if (typeof rawId !== 'string' || !rawId.trim()) {
+      return false;
+    }
+    return resourceLedgerStore.remove(rawId);
+  });
+
+  handleMain('ledger:clear-unpinned', () => resourceLedgerStore.clearUnpinned());
 
   // ==================== External Channels (Main Shell Only) ====================
 
@@ -540,6 +1297,7 @@ export function registerIpcHandlers(deps: RegisterIpcDeps): IpcBridgeHandle {
       filename,
       headers
     );
+    clipboardWatcher.ignoreText(command);
     clipboard.writeText(command);
     return command;
   });
@@ -548,8 +1306,11 @@ export function registerIpcHandlers(deps: RegisterIpcDeps): IpcBridgeHandle {
 
   onPan('gm:claim-nonce', (event, candidateNonce) => {
     const frameUrl = getFrameUrl(event);
-    event.returnValue = frameUrl
+    const accepted = frameUrl
       ? viewManager.claimNonce(event.sender, candidateNonce, frameUrl)
+      : false;
+    event.returnValue = accepted
+      ? { accepted: true, snapshot: scopeGmSnapshotForSender(event.sender, gmStore.getAll()) }
       : false;
   });
 
@@ -558,12 +1319,18 @@ export function registerIpcHandlers(deps: RegisterIpcDeps): IpcBridgeHandle {
       event.returnValue = {};
       return;
     }
-    event.returnValue = gmStore.getAll();
+    event.returnValue = scopeGmSnapshotForSender(event.sender, gmStore.getAll());
   });
 
   onPan('gm:set-value', (event, rawPayload) => {
     if (!isAuthorizedPanEvent(event) || !isPlainRecord(rawPayload)) return;
     if (typeof rawPayload.key !== 'string' || !rawPayload.key) return;
+    if (
+      rawPayload.key === 'baidu_access_token' &&
+      viewManager.resolvePanIdForSender(event.sender) !== 'baidu'
+    ) {
+      return;
+    }
     gmStore.set(rawPayload.key, rawPayload.value);
     viewManager.broadcastGmChange({ key: rawPayload.key, value: rawPayload.value });
   });
@@ -571,13 +1338,21 @@ export function registerIpcHandlers(deps: RegisterIpcDeps): IpcBridgeHandle {
   onPan('gm:delete-value', (event, rawPayload) => {
     if (!isAuthorizedPanEvent(event) || !isPlainRecord(rawPayload)) return;
     if (typeof rawPayload.key !== 'string' || !rawPayload.key) return;
+    if (
+      rawPayload.key === 'baidu_access_token' &&
+      viewManager.resolvePanIdForSender(event.sender) !== 'baidu'
+    ) {
+      return;
+    }
     gmStore.delete(rawPayload.key);
     viewManager.broadcastGmChange({ key: rawPayload.key, deleted: true });
   });
 
   onPan('gm:set-clipboard', (event, text) => {
     if (!isAuthorizedPanEvent(event)) return;
-    clipboard.writeText(typeof text === 'string' ? text : String(text ?? ''));
+    const value = typeof text === 'string' ? text : String(text ?? '');
+    clipboardWatcher.ignoreText(value);
+    clipboard.writeText(value);
   });
 
   onPan('gm:open-tab', (event, rawPayload) => {
@@ -679,6 +1454,26 @@ export function registerIpcHandlers(deps: RegisterIpcDeps): IpcBridgeHandle {
       ? rawInput.panId
       : viewManager.resolvePanIdForSender(event.sender);
     const mirrorUrls = parseMirrorUrls(rawInput.mirrorUrls);
+    const headers: Record<string, string> = pickStringHeaders(rawInput.headers) ?? {};
+    const explicitCookieKey = Object.keys(headers).find((k) => k.toLowerCase() === 'cookie');
+    const explicitCookieSuppressed =
+      explicitCookieKey !== undefined && headers[explicitCookieKey].trim() === '';
+    if (!explicitCookieSuppressed && typeof viewManager.getCookieHeader === 'function') {
+      const sessionCookie = await viewManager.getCookieHeader(rawInput.url).catch(() => '');
+      if (sessionCookie) {
+        const explicitCookie = explicitCookieKey ? headers[explicitCookieKey] : undefined;
+        const mergedCookie = mergeCookieHeaders(sessionCookie, explicitCookie);
+        if (mergedCookie) {
+          for (const key of Object.keys(headers)) {
+            if (key.toLowerCase() === 'cookie') {
+              delete headers[key];
+            }
+          }
+          headers.Cookie = mergedCookie;
+        }
+      }
+    }
+    const sourceRef = sanitizeDownloadSourceRef(rawInput.sourceRef, panId);
     const input: EnqueueDownloadInput = {
       url: rawInput.url,
       ...(mirrorUrls !== undefined ? { mirrorUrls } : {}),
@@ -687,15 +1482,16 @@ export function registerIpcHandlers(deps: RegisterIpcDeps): IpcBridgeHandle {
         typeof rawInput.size === 'number' && Number.isFinite(rawInput.size)
           ? rawInput.size
           : undefined,
-      headers: pickStringHeaders(rawInput.headers),
-      panId
+      headers,
+      panId,
+      ...(sourceRef !== undefined ? { sourceRef } : {})
     };
 
     const sender = event.sender;
     const senderId = sender.id;
     const trace = panId === 'quark' ? parseTrace(rawInput.linkTrace) : undefined;
     const snap = await downloadManager.enqueue(input, 'script', trace?.operation);
-    panTaskOwners.set(snap.id, { webContents: sender, senderId });
+    panTasks.register(snap.id, { webContents: sender, senderId });
 
     sendToast({
       id: randomUUID(),
@@ -705,49 +1501,61 @@ export function registerIpcHandlers(deps: RegisterIpcDeps): IpcBridgeHandle {
       actionRoute: 'downloads'
     });
 
-    return snap;
+    return redactSnapshotForIpc(snap);
   });
 
   handlePan('gm:cancel-download', (event, rawTaskId) => {
     if (typeof rawTaskId !== 'string' || !rawTaskId) return false;
-    const owner = panTaskOwners.get(rawTaskId);
+    const owner = panTasks.getOwner(rawTaskId);
     if (!owner || owner.senderId !== event.sender.id) {
       return false;
     }
-    panTaskOwners.delete(rawTaskId);
+    panTasks.forget(rawTaskId);
     return downloadManager.cancel(rawTaskId);
   });
 
   return {
     broadcastTelemetry(payload: DownloadTelemetryPayload): void {
+      const redactedPayload = redactTelemetryForIpc(payload);
       if (!mainWindow.isDestroyed() && !mainWindow.webContents.isDestroyed()) {
-        mainWindow.webContents.send('download:telemetry', payload);
+        if (isMainWindowSuspended()) {
+          deferredTelemetrySync = true;
+        } else {
+          deferredTelemetrySync = false;
+          mainWindow.webContents.send('download:telemetry', redactedPayload);
+        }
       }
 
-      if (panTaskOwners.size === 0) return;
-
-      for (const task of payload.tasks) {
-        const owner = panTaskOwners.get(task.id);
+      for (const task of redactedPayload.tasks) {
+        const owner = panTasks.getOwner(task.id);
         if (!owner) continue;
         if (owner.webContents.isDestroyed()) {
-          panTaskOwners.delete(task.id);
+          panTasks.forget(task.id);
           continue;
         }
         owner.webContents.send('gm:download-progress', task);
-        if (TERMINAL_DOWNLOAD_STATUSES.has(task.status)) {
-          panTaskOwners.delete(task.id);
+        if (shouldReleasePanTaskOwner(task)) {
+          panTasks.forget(task.id);
         }
       }
     },
 
+    notifyLinkRefresh(event: LinkRefreshEvent): void {
+      panTasks.notify(event);
+    },
+
     dispose(): void {
+      if (!mainWindow.isDestroyed()) {
+        mainWindow.removeListener('show', syncWindowTelemetry);
+        mainWindow.removeListener('restore', syncWindowTelemetry);
+      }
       for (const channel of registeredHandles) {
         ipcMain.removeHandler(channel);
       }
       for (const { channel, listener } of registeredListeners) {
         ipcMain.removeListener(channel, listener);
       }
-      panTaskOwners.clear();
+      panTasks.clear();
       xhrOwners.clear();
     }
   };
