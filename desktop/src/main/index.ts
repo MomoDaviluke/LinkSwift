@@ -25,17 +25,25 @@ import type {
   DownloadStatus,
   DownloadTaskSnapshot,
   DownloadTelemetryPayload,
+  PanId,
   ToastMessage
 } from '../shared/types';
 import { ClipboardWatcher, stripSensitiveQueryParams } from './clipboard-watcher';
 import type { IDownloadEngine } from './download/engine-interface';
 import { UtilityDownloadEngineProxy } from './download/utility-engine-proxy';
-import { AuthWindowManager } from './drivers/auth-window';
+import { AliyunDriver, type AliyunCredentials } from './drivers/aliyun-driver';
+import { AuthWindowManager, REQUIRED_AUTH_COOKIE_NAMES } from './drivers/auth-window';
 import { BaiduDriver } from './drivers/baidu-driver';
+import { GuangyaDriver, type GuangyaCredentials } from './drivers/guangya-driver';
 import { LanzouDriver } from './drivers/lanzou-driver';
+import { McloudDriver } from './drivers/mcloud-driver';
+import { Pan123Driver, type Pan123Credentials } from './drivers/pan123-driver';
 import { QuarkDriver } from './drivers/quark-driver';
 import { DriverRegistry } from './drivers/registry';
+import { TcloudDriver, type TcloudFetch } from './drivers/tcloud-driver';
+import { UcDriver } from './drivers/uc-driver';
 import { WebDavDriver } from './drivers/webdav-driver';
+import { XunleiDriver, type XunleiCredentials } from './drivers/xunlei-driver';
 import { ExternalPusher } from './external';
 import { registerIpcHandlers, type IpcBridgeHandle } from './ipc';
 import { GmXhrService } from './pan/gm-xhr';
@@ -54,6 +62,7 @@ import {
 } from './pan/view-manager';
 import { isAllowedShellNavigation } from './security-guards';
 import { ConfigStore } from './store/config-store';
+import { DriverAuthStore } from './store/driver-auth-store';
 import { GMStore } from './store/gm-store';
 import { ResourceLedgerStore } from './store/resource-ledger';
 import { WebDavMountStore, type SecretCipher } from './store/webdav-store';
@@ -76,6 +85,7 @@ let configStore: ConfigStore | null = null;
 let gmStore: GMStore | null = null;
 let resourceLedgerStore: ResourceLedgerStore | null = null;
 let webdavMountStore: WebDavMountStore | null = null;
+let driverAuthStore: DriverAuthStore | null = null;
 let driverRegistry: DriverRegistry | null = null;
 let authWindowManager: AuthWindowManager | null = null;
 const registeredWebDavDriverIds = new Set<string>();
@@ -353,6 +363,284 @@ function createElectronSecretCipher(): SecretCipher {
   };
 }
 
+function parseOptionalTimestamp(raw: unknown): number | undefined {
+  if (typeof raw === 'number') {
+    return Number.isFinite(raw) && raw > 0 ? Math.floor(raw) : undefined;
+  }
+  if (typeof raw === 'string' && raw.trim()) {
+    const trimmed = raw.trim();
+    if (/^\d+$/.test(trimmed)) {
+      const num = Number(trimmed);
+      return Number.isFinite(num) && num > 0 ? Math.floor(num) : undefined;
+    }
+    const ms = Date.parse(trimmed);
+    return Number.isFinite(ms) && ms > 0 ? ms : undefined;
+  }
+  return undefined;
+}
+
+function readXunleiCredentials(store: DriverAuthStore): XunleiCredentials | null {
+  const raw = store.getRecord<Record<string, unknown>>('xunlei');
+  if (!raw || typeof raw.accessToken !== 'string' || !raw.accessToken.trim()) {
+    return null;
+  }
+  const expiresAt = parseOptionalTimestamp(raw.expiresAt);
+  const captchaExpiresAt = parseOptionalTimestamp(raw.captchaExpiresAt);
+  return {
+    accessToken: raw.accessToken,
+    ...(typeof raw.tokenType === 'string' ? { tokenType: raw.tokenType } : {}),
+    ...(typeof raw.refreshToken === 'string' ? { refreshToken: raw.refreshToken } : {}),
+    ...(typeof raw.clientId === 'string' ? { clientId: raw.clientId } : {}),
+    ...(typeof raw.userId === 'string' ? { userId: raw.userId } : {}),
+    ...(expiresAt !== undefined ? { expiresAt } : {}),
+    ...(typeof raw.captchaToken === 'string' ? { captchaToken: raw.captchaToken } : {}),
+    ...(captchaExpiresAt !== undefined ? { captchaExpiresAt } : {}),
+    ...(typeof raw.deviceId === 'string' ? { deviceId: raw.deviceId } : {})
+  };
+}
+
+const MAX_MANUAL_FETCH_BODY_BYTES = 4 * 1024 * 1024;
+
+function readIncomingHeader(
+  headers: Record<string, string | string[]> | undefined,
+  name: string
+): string | null {
+  if (!headers) return null;
+  const target = name.toLowerCase();
+  for (const [key, value] of Object.entries(headers)) {
+    if (key.toLowerCase() !== target) continue;
+    if (Array.isArray(value)) return value[0] ?? null;
+    return typeof value === 'string' ? value : null;
+  }
+  return null;
+}
+
+function manualRedirectFetch(
+  url: string,
+  init?: Parameters<TcloudFetch>[1]
+): ReturnType<TcloudFetch> {
+  return new Promise((resolve, reject) => {
+    const signal = init?.signal;
+    if (signal?.aborted) {
+      const abortErr = new Error('The operation was aborted');
+      abortErr.name = 'AbortError';
+      reject(abortErr);
+      return;
+    }
+
+    const req = net.request({
+      method: init?.method ?? 'GET',
+      url,
+      redirect: 'manual'
+    });
+
+    let settled = false;
+    const onAbort = () => {
+      if (settled) return;
+      settled = true;
+      req.abort();
+      const abortErr = new Error('The operation was aborted');
+      abortErr.name = 'AbortError';
+      reject(abortErr);
+    };
+    const cleanup = () => {
+      signal?.removeEventListener('abort', onAbort);
+    };
+    signal?.addEventListener('abort', onAbort, { once: true });
+
+    if (init?.headers) {
+      for (const [k, v] of Object.entries(init.headers)) {
+        req.setHeader(k, v);
+      }
+    }
+
+    req.on('redirect', (statusCode, _method, redirectUrl, responseHeaders) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      resolve({
+        ok: false,
+        status: statusCode,
+        url,
+        headers: {
+          get: (name: string) =>
+            name.toLowerCase() === 'location'
+              ? redirectUrl
+              : readIncomingHeader(responseHeaders, name)
+        },
+        json: async () => ({})
+      });
+      try {
+        req.abort();
+      } catch {
+        // Ignore abort errors after manual redirect capture.
+      }
+    });
+
+    req.on('response', (res) => {
+      const chunks: Buffer[] = [];
+      let totalBytes = 0;
+      const statusCode = res.statusCode ?? 0;
+
+      res.on('data', (chunk: Buffer) => {
+        if (settled) return;
+        const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+        totalBytes += buf.length;
+        if (totalBytes > MAX_MANUAL_FETCH_BODY_BYTES) {
+          settled = true;
+          cleanup();
+          try {
+            req.abort();
+          } catch {
+            // Ignore abort errors on oversized body rejection.
+          }
+          reject(new Error('Response body exceeded 4 MiB limit'));
+          return;
+        }
+        chunks.push(buf);
+      });
+
+      res.on('end', () => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        const bodyText = Buffer.concat(chunks).toString('utf8');
+        resolve({
+          ok: statusCode >= 200 && statusCode < 300,
+          status: statusCode,
+          url,
+          headers: {
+            get: (name: string) => readIncomingHeader(res.headers, name)
+          },
+          json: async () => JSON.parse(bodyText)
+        });
+      });
+
+      res.on('error', (err) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        reject(err);
+      });
+    });
+
+    req.on('error', (err) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      reject(err);
+    });
+
+    if (init?.body !== undefined) {
+      req.write(init.body);
+    }
+    req.end();
+  });
+}
+
+function createDriverFetch(): TcloudFetch {
+  return async (url, init) => {
+    if (init?.redirect === 'manual') {
+      return manualRedirectFetch(url, init);
+    }
+    const res = await net.fetch(url, {
+      method: init?.method,
+      headers: init?.headers,
+      body: init?.body,
+      signal: init?.signal
+    });
+    return {
+      ok: res.ok,
+      status: res.status,
+      url: res.url,
+      headers: {
+        get: (name: string) => res.headers.get(name)
+      },
+      json: () => res.json()
+    };
+  };
+}
+
+function createPanCookieHelpers(panId: PanId) {
+  const panSession = session.fromPartition(PAN_SESSION_PARTITION);
+  const panMeta = getPanMeta(panId);
+  const requiredAuthCookieNames = REQUIRED_AUTH_COOKIE_NAMES[panId] ?? panMeta.authCookieNames;
+  let fallbackHost = '';
+  try {
+    fallbackHost = new URL(panMeta.homeUrl).hostname;
+  } catch {
+    fallbackHost = panMeta.domains[0] ?? '';
+  }
+
+  return {
+    getCookieHeader: async (url: string): Promise<string> => {
+      const seenNames = new Set<string>();
+      const pairs: string[] = [];
+      const appendCookies = (cookies: Array<{ name: string; value: string }>) => {
+        for (const c of cookies) {
+          if (!c.name || seenNames.has(c.name)) continue;
+          seenNames.add(c.name);
+          pairs.push(`${c.name}=${c.value}`);
+        }
+      };
+      appendCookies(await panSession.cookies.get({ url }));
+      if (panId === 'tcloud') {
+        let isTrustedTcloudTarget = false;
+        try {
+          const parsed = new URL(url);
+          const host = parsed.hostname.toLowerCase();
+          isTrustedTcloudTarget =
+            parsed.protocol === 'https:' && (host === '189.cn' || host.endsWith('.189.cn'));
+        } catch {
+          isTrustedTcloudTarget = false;
+        }
+        if (isTrustedTcloudTarget) {
+          appendCookies(await panSession.cookies.get({ url: 'https://cloud.189.cn/' }));
+        }
+      }
+      return pairs.join('; ');
+    },
+    hasAuthCookies: async (): Promise<boolean> => {
+      for (const domain of panMeta.cookieDomains) {
+        const cookies = await panSession.cookies.get({ domain });
+        if (
+          cookies.some(
+            (c) =>
+              requiredAuthCookieNames.includes(c.name) &&
+              typeof c.value === 'string' &&
+              c.value.trim().length > 0
+          )
+        ) {
+          return true;
+        }
+      }
+      return false;
+    },
+    clearAuthCookies: async (): Promise<void> => {
+      const seen = new Set<string>();
+      for (const domain of panMeta.cookieDomains) {
+        const cookies = await panSession.cookies.get({ domain });
+        for (const cookie of cookies) {
+          if (!panMeta.authCookieNames.includes(cookie.name)) continue;
+          const host = (cookie.domain || fallbackHost || domain).replace(/^\.+/, '');
+          const cookiePath = cookie.path || '/';
+          const key = `${host}|${cookiePath}|${cookie.name}`;
+          if (seen.has(key)) continue;
+          seen.add(key);
+          await panSession.cookies
+            .remove(`https://${host}${cookiePath}`, cookie.name)
+            .catch(() => undefined);
+          if (!cookie.secure) {
+            await panSession.cookies
+              .remove(`http://${host}${cookiePath}`, cookie.name)
+              .catch(() => undefined);
+          }
+        }
+      }
+    }
+  };
+}
+
 function broadcastScopedGmChange(key: string, value: unknown): void {
   const scopePanId = key === 'baidu_access_token' ? 'baidu' : undefined;
   if (value === undefined) {
@@ -398,9 +686,14 @@ function ensureCoreServices(): void {
   configStore = new ConfigStore(join(userDataDir, 'config.json'), defaultDownloadDir);
   gmStore = new GMStore(join(userDataDir, 'gm-store.json'));
   resourceLedgerStore = new ResourceLedgerStore(join(userDataDir, 'resource-ledger.json'));
+  const secretCipher = createElectronSecretCipher();
   webdavMountStore = new WebDavMountStore(
     join(userDataDir, 'webdav-mounts.json'),
-    createElectronSecretCipher()
+    secretCipher
+  );
+  driverAuthStore = new DriverAuthStore(
+    join(userDataDir, 'driver-auth.json'),
+    secretCipher
   );
   externalPusher = new ExternalPusher();
 
@@ -448,49 +741,96 @@ function ensureCoreServices(): void {
     }
   });
 
-  const panSession = session.fromPartition(PAN_SESSION_PARTITION);
-  const quarkMeta = getPanMeta('quark');
+  const driverFetch = createDriverFetch();
+  const authStore = driverAuthStore;
   driverRegistry = new DriverRegistry();
   driverRegistry.register(
     new BaiduDriver({
       gmStore,
-      fetchImpl: (url, init) => net.fetch(url, init),
+      fetchImpl: driverFetch,
       linkResolver: baiduResolver,
       onGmChanged: broadcastScopedGmChange
     })
   );
   driverRegistry.register(
     new QuarkDriver({
-      getCookieHeader: async (url: string) => {
-        const cookies = await panSession.cookies.get({ url });
-        return cookies.map((c) => `${c.name}=${c.value}`).join('; ');
+      ...createPanCookieHelpers('quark'),
+      fetchImpl: driverFetch
+    })
+  );
+  driverRegistry.register(
+    new UcDriver({
+      ...createPanCookieHelpers('uc'),
+      fetchImpl: driverFetch
+    })
+  );
+  driverRegistry.register(
+    new AliyunDriver({
+      getCredentials: () =>
+        authStore.getRecord<AliyunCredentials & Record<string, unknown>>('aliyun'),
+      saveCredentials: async (next) => {
+        await authStore.setRecord('aliyun', { ...next });
       },
-      hasAuthCookies: async () => {
-        const cookies = await panSession.cookies.get({ domain: 'quark.cn' });
-        return cookies.some(
-          (c) =>
-            quarkMeta.authCookieNames.includes(c.name) &&
-            typeof c.value === 'string' &&
-            c.value.trim().length > 0
-        );
+      clearCredentials: async () => {
+        await authStore.deleteRecord('aliyun');
       },
-      clearAuthCookies: async () => {
-        const cookies = await panSession.cookies.get({ domain: 'quark.cn' });
-        for (const cookie of cookies) {
-          if (!quarkMeta.authCookieNames.includes(cookie.name)) continue;
-          const host = (cookie.domain || 'pan.quark.cn').replace(/^\.+/, '');
-          const cookiePath = cookie.path || '/';
-          await panSession.cookies
-            .remove(`https://${host}${cookiePath}`, cookie.name)
-            .catch(() => undefined);
-          if (!cookie.secure) {
-            await panSession.cookies
-              .remove(`http://${host}${cookiePath}`, cookie.name)
-              .catch(() => undefined);
-          }
-        }
+      fetchImpl: driverFetch
+    })
+  );
+  driverRegistry.register(
+    new Pan123Driver({
+      getCredentials: () =>
+        authStore.getRecord<Pan123Credentials & Record<string, unknown>>('pan123'),
+      clearCredentials: async () => {
+        await authStore.deleteRecord('pan123');
       },
-      fetchImpl: (url, init) => net.fetch(url, init)
+      fetchImpl: driverFetch
+    })
+  );
+  driverRegistry.register(
+    new TcloudDriver({
+      ...createPanCookieHelpers('tcloud'),
+      getCachedToken: () => {
+        const rec = authStore.getRecord<{ accessToken?: unknown }>('tcloud');
+        return typeof rec?.accessToken === 'string' && rec.accessToken.trim()
+          ? rec.accessToken.trim()
+          : null;
+      },
+      saveCachedToken: async (accessToken) => {
+        await authStore.setRecord('tcloud', { accessToken });
+      },
+      clearCachedToken: async () => {
+        await authStore.deleteRecord('tcloud');
+      },
+      fetchImpl: driverFetch
+    })
+  );
+  driverRegistry.register(
+    new McloudDriver({
+      ...createPanCookieHelpers('mcloud'),
+      fetchImpl: driverFetch
+    })
+  );
+  driverRegistry.register(
+    new XunleiDriver({
+      getCredentials: () => readXunleiCredentials(authStore),
+      saveCredentials: async (next) => {
+        await authStore.setRecord('xunlei', { ...next });
+      },
+      clearCredentials: async () => {
+        await authStore.deleteRecord('xunlei');
+      },
+      fetchImpl: driverFetch
+    })
+  );
+  driverRegistry.register(
+    new GuangyaDriver({
+      getCredentials: () =>
+        authStore.getRecord<GuangyaCredentials & Record<string, unknown>>('guangya'),
+      clearCredentials: async () => {
+        await authStore.deleteRecord('guangya');
+      },
+      fetchImpl: driverFetch
     })
   );
   driverRegistry.register(new LanzouDriver(new LanzouResolver()));
@@ -498,6 +838,7 @@ function ensureCoreServices(): void {
 
   authWindowManager = new AuthWindowManager({
     gmStore,
+    driverAuthStore: authStore,
     onGmChanged: broadcastScopedGmChange
   });
   refreshCoordinator = new LinkRefreshCoordinator({
@@ -710,7 +1051,8 @@ if (!gotSingleInstanceLock) {
           configStore?.flush(),
           gmStore?.flush(),
           resourceLedgerStore?.flush(),
-          webdavMountStore?.flush()
+          webdavMountStore?.flush(),
+          driverAuthStore?.flush()
         ]);
       } finally {
         syncPowerSaveBlocker(false);

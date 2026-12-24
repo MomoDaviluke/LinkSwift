@@ -12,6 +12,8 @@ interface WebDavDraft {
 }
 
 const {
+  driverUsesDirId,
+  normalizeBreadcrumbDirId,
   toggleEntrySelection,
   selectAllDownloadable,
   getSelectedDownloadableEntries,
@@ -21,6 +23,8 @@ const {
   mergePaginatedEntries,
   validateWebDavDraft
 } = await vi.importActual<{
+  driverUsesDirId: (driverId: string) => boolean;
+  normalizeBreadcrumbDirId: (dirId: string | undefined) => string | undefined;
   toggleEntrySelection: (selectedIds: ReadonlySet<string>, entryId: string) => Set<string>;
   selectAllDownloadable: (items: readonly NativeFileEntry[]) => Set<string>;
   getSelectedDownloadableEntries: (
@@ -52,6 +56,26 @@ function makeEntry(overrides: Partial<NativeFileEntry> = {}): NativeFileEntry {
     ...overrides
   };
 }
+
+describe('driverUsesDirId and normalizeBreadcrumbDirId', () => {
+  it('identifies all 8 dirId-based native pans and excludes path/share drivers', () => {
+    for (const id of ['quark', 'uc', 'aliyun', 'pan123', 'tcloud', 'mcloud', 'xunlei', 'guangya']) {
+      expect(driverUsesDirId(id)).toBe(true);
+    }
+    for (const id of ['baidu', 'lanzou', 'webdav:mount-1', '']) {
+      expect(driverUsesDirId(id)).toBe(false);
+    }
+  });
+
+  it('normalizes empty root dirId to undefined while preserving canonical non-empty roots', () => {
+    expect(normalizeBreadcrumbDirId(undefined)).toBeUndefined();
+    expect(normalizeBreadcrumbDirId('')).toBeUndefined();
+    expect(normalizeBreadcrumbDirId('0')).toBe('0');
+    expect(normalizeBreadcrumbDirId('root')).toBe('root');
+    expect(normalizeBreadcrumbDirId('-11')).toBe('-11');
+    expect(normalizeBreadcrumbDirId('/')).toBe('/');
+  });
+});
 
 describe('selection helpers', () => {
   it('toggles selection without mutating original set', () => {

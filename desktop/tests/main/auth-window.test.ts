@@ -10,16 +10,26 @@ import {
   AuthWindowManager,
   BAIDU_OAUTH_URL,
   extractBaiduAccessTokenFromUrl,
+  getTokenCaptureScript,
+  parseCapturedTokenRecord,
   type AuthCookieItem,
   type AuthSessionLike,
   type AuthWindowLike
 } from '../../src/main/drivers/auth-window';
 
-function createFakeWindow() {
+function createFakeWindow(options?: {
+  initialUrl?: string;
+  executeJavaScript?: (code: string) => Promise<unknown>;
+}) {
   const wcEmitter = new EventEmitter();
   const winEmitter = new EventEmitter();
   let destroyed = false;
+  let currentUrl = options?.initialUrl ?? '';
   let popupHandler: ((details: { url: string }) => { action: 'deny' | 'allow' }) | undefined;
+
+  const execJs = options?.executeJavaScript
+    ? vi.fn(options.executeJavaScript)
+    : vi.fn().mockResolvedValue(null);
 
   const win: AuthWindowLike = {
     webContents: {
@@ -31,7 +41,9 @@ function createFakeWindow() {
       },
       setWindowOpenHandler: (handler) => {
         popupHandler = handler;
-      }
+      },
+      getURL: () => currentUrl,
+      executeJavaScript: execJs as NonNullable<AuthWindowLike['webContents']['executeJavaScript']>
     },
     loadURL: vi.fn().mockResolvedValue(undefined),
     focus: vi.fn(),
@@ -51,7 +63,29 @@ function createFakeWindow() {
     win,
     wcEmitter,
     winEmitter,
+    setUrl: (url: string) => {
+      currentUrl = url;
+    },
     getPopupHandler: () => popupHandler
+  };
+}
+
+import type { DriverAuthStore } from '../../src/main/store/driver-auth-store';
+
+function createMemoryDriverAuthStore() {
+  const map = new Map<string, Record<string, unknown>>();
+  const getRecord = vi.fn((panId: string) => {
+    const rec = map.get(panId);
+    return rec ? { ...rec } : null;
+  }) as unknown as DriverAuthStore['getRecord'];
+  return {
+    map,
+    getRecord,
+    hasRecord: vi.fn((panId: string) => map.has(panId)),
+    setRecord: vi.fn(async (panId: string, record: Record<string, unknown>) => {
+      map.set(panId, { ...record });
+    }),
+    deleteRecord: vi.fn(async (panId: string) => map.delete(panId))
   };
 }
 
@@ -383,5 +417,385 @@ describe('AuthWindowManager', () => {
     expect(quarkWin.win.destroy).toHaveBeenCalledTimes(1);
     expect(fakeSession.emitter.listenerCount('changed')).toBe(0);
     expect(baiduWin.wcEmitter.listenerCount('did-navigate')).toBe(0);
+  });
+
+  it('captures token-auth records for aliyun, pan123, xunlei, and guangya', async () => {
+    vi.useFakeTimers();
+    const gmStore = createMemoryGmStore();
+    const driverAuthStore = createMemoryDriverAuthStore();
+
+    const aliyunWin = createFakeWindow({
+      initialUrl: 'https://www.alipan.com/drive/file/backup',
+      executeJavaScript: async () =>
+        JSON.stringify({
+          access_token: 'ali_access_1',
+          token_type: 'Bearer',
+          refresh_token: 'ali_refresh_1',
+          default_drive_id: 'drv_def',
+          resource_drive_id: 'drv_res',
+          expire_time: '2099-01-01T00:00:00Z'
+        })
+    });
+    const pan123Win = createFakeWindow({
+      initialUrl: 'https://www.123pan.com/',
+      executeJavaScript: async () => ({
+        authorToken: 'p123_tok',
+        loginUuid: 'uuid_99'
+      })
+    });
+    const xunleiWin = createFakeWindow({
+      initialUrl: 'https://pan.xunlei.com/',
+      executeJavaScript: async () => ({
+        deviceId: 'dev_xl',
+        credentialsList: [
+          '{broken',
+          JSON.stringify({
+            access_token: 'xl_access',
+            token_type: 'Bearer',
+            refresh_token: 'xl_refresh',
+            client_id: 'xl_cid',
+            sub: 'xl_uid',
+            expires_at: '2099-01-01T00:00:00Z'
+          })
+        ],
+        captchaList: [JSON.stringify({ token: 'xl_cap', expires_at: '2099-01-02T00:00:00Z' })]
+      })
+    });
+    const guangyaWin = createFakeWindow({
+      initialUrl: 'https://www.guangyapan.com/',
+      executeJavaScript: async () => ({
+        deviceId: 'dev_gy',
+        credentialsList: [JSON.stringify({ access_token: 'gy_access', token_type: 'Bearer' })],
+        captchaList: [JSON.stringify({ captcha_token: 'gy_cap' })]
+      })
+    });
+
+    const createWindow = vi
+      .fn()
+      .mockReturnValueOnce(aliyunWin.win)
+      .mockReturnValueOnce(pan123Win.win)
+      .mockReturnValueOnce(xunleiWin.win)
+      .mockReturnValueOnce(guangyaWin.win);
+
+    const manager = new AuthWindowManager({
+      gmStore,
+      driverAuthStore,
+      createWindow,
+      tokenPollIntervalMs: 100
+    });
+
+    expect(await manager.authenticate('aliyun')).toEqual({
+      authenticated: true,
+      mode: 'native',
+      detail: '阿里云盘登录成功'
+    });
+    expect(driverAuthStore.map.get('aliyun')).toEqual({
+      accessToken: 'ali_access_1',
+      tokenType: 'Bearer',
+      refreshToken: 'ali_refresh_1',
+      defaultDriveId: 'drv_def',
+      resourceDriveId: 'drv_res',
+      expireTime: '2099-01-01T00:00:00Z'
+    });
+    expect(aliyunWin.win.destroy).toHaveBeenCalledTimes(1);
+
+    expect(await manager.authenticate('pan123')).toEqual({
+      authenticated: true,
+      mode: 'native',
+      detail: '123 云盘登录成功'
+    });
+    expect(driverAuthStore.map.get('pan123')).toEqual({
+      authorToken: 'p123_tok',
+      loginUuid: 'uuid_99'
+    });
+
+    expect(await manager.authenticate('xunlei')).toEqual({
+      authenticated: true,
+      mode: 'native',
+      detail: '迅雷云盘登录成功'
+    });
+    expect(driverAuthStore.map.get('xunlei')).toEqual({
+      accessToken: 'xl_access',
+      tokenType: 'Bearer',
+      refreshToken: 'xl_refresh',
+      clientId: 'xl_cid',
+      userId: 'xl_uid',
+      expiresAt: '2099-01-01T00:00:00Z',
+      captchaToken: 'xl_cap',
+      captchaExpiresAt: '2099-01-02T00:00:00Z',
+      deviceId: 'dev_xl'
+    });
+
+    expect(await manager.authenticate('guangya')).toEqual({
+      authenticated: true,
+      mode: 'native',
+      detail: '光鸭云盘登录成功'
+    });
+    expect(driverAuthStore.map.get('guangya')).toEqual({
+      accessToken: 'gy_access',
+      tokenType: 'Bearer',
+      captchaToken: 'gy_cap',
+      deviceId: 'dev_gy'
+    });
+  });
+
+  it('rejects untrusted origins, respects force:true deletion, and clears poll timer on close', async () => {
+    vi.useFakeTimers();
+    const gmStore = createMemoryGmStore();
+    const driverAuthStore = createMemoryDriverAuthStore();
+    driverAuthStore.map.set('aliyun', { accessToken: 'old_tok', tokenType: 'Bearer' });
+
+    const fakeWin = createFakeWindow({
+      initialUrl: 'https://alipan.com.evil.com/login',
+      executeJavaScript: async () =>
+        JSON.stringify({ access_token: 'new_tok', token_type: 'Bearer' })
+    });
+    const createWindow = vi.fn().mockReturnValue(fakeWin.win);
+    const manager = new AuthWindowManager({
+      gmStore,
+      driverAuthStore,
+      createWindow,
+      tokenPollIntervalMs: 100
+    });
+
+    // Without force, existing record resolves immediately
+    expect(await manager.authenticate('aliyun')).toEqual({
+      authenticated: true,
+      mode: 'native',
+      detail: '已登录阿里云盘'
+    });
+    expect(createWindow).not.toHaveBeenCalled();
+
+    // With force:true, old record is deleted before opening window
+    const authPromise = manager.authenticate('aliyun', { force: true });
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(driverAuthStore.deleteRecord).toHaveBeenCalledWith('aliyun');
+    expect(driverAuthStore.map.has('aliyun')).toBe(false);
+    expect(createWindow).toHaveBeenCalledTimes(1);
+
+    // Untrusted lookalike host must NOT execute capture script
+    fakeWin.wcEmitter.emit('did-finish-load');
+    await vi.advanceTimersByTimeAsync(250);
+    expect(fakeWin.win.webContents.executeJavaScript).not.toHaveBeenCalled();
+
+    // HTTP downgrade on real domain must NOT execute capture script
+    fakeWin.setUrl('http://www.alipan.com/drive/file/backup');
+    fakeWin.wcEmitter.emit('did-navigate');
+    await vi.advanceTimersByTimeAsync(250);
+    expect(fakeWin.win.webContents.executeJavaScript).not.toHaveBeenCalled();
+
+    // Closing cleans up poll timer and listeners
+    fakeWin.winEmitter.emit('closed');
+    expect(await authPromise).toEqual({
+      authenticated: false,
+      mode: 'native',
+      detail: '已取消登录'
+    });
+    expect(fakeWin.wcEmitter.listenerCount('did-finish-load')).toBe(0);
+    expect(fakeWin.wcEmitter.listenerCount('did-navigate')).toBe(0);
+    expect(fakeWin.wcEmitter.listenerCount('did-navigate-in-page')).toBe(0);
+
+    await vi.advanceTimersByTimeAsync(500);
+    expect(fakeWin.win.webContents.executeJavaScript).not.toHaveBeenCalled();
+  });
+
+  it('HIGH #1: force:true clears localStorage for token pans and ignores stale identical token until fresh token appears', async () => {
+    vi.useFakeTimers();
+    const gmStore = createMemoryGmStore();
+    const driverAuthStore = createMemoryDriverAuthStore();
+    driverAuthStore.map.set('aliyun', { accessToken: 'stale_tok_1', tokenType: 'Bearer' });
+
+    const clearStorageData = vi.fn().mockResolvedValue(undefined);
+    const fakeSession = createFakeSession([]);
+    fakeSession.session.clearStorageData = clearStorageData;
+
+    let returnedToken = 'stale_tok_1';
+    const fakeWin = createFakeWindow({
+      initialUrl: 'https://www.alipan.com/drive/file/backup',
+      executeJavaScript: async () =>
+        JSON.stringify({ access_token: returnedToken, token_type: 'Bearer' })
+    });
+    const createWindow = vi.fn().mockReturnValue(fakeWin.win);
+
+    const manager = new AuthWindowManager({
+      gmStore,
+      driverAuthStore,
+      createWindow,
+      getSession: () => fakeSession.session,
+      tokenPollIntervalMs: 100
+    });
+
+    const authPromise = manager.authenticate('aliyun', { force: true });
+    await Promise.resolve();
+    await Promise.resolve();
+    await vi.advanceTimersByTimeAsync(50);
+
+    expect(driverAuthStore.deleteRecord).toHaveBeenCalledWith('aliyun');
+    expect(clearStorageData).toHaveBeenCalledWith({
+      origin: 'https://www.alipan.com',
+      storages: ['localstorage']
+    });
+    expect(clearStorageData).toHaveBeenCalledWith({
+      origin: 'https://alipan.com',
+      storages: ['localstorage']
+    });
+
+    // Polling with stale identical token must NOT settle
+    await vi.advanceTimersByTimeAsync(250);
+    expect(fakeWin.win.destroy).not.toHaveBeenCalled();
+    expect(driverAuthStore.map.has('aliyun')).toBe(false);
+
+    // Once a fresh token appears, it captures and settles cleanly
+    returnedToken = 'fresh_tok_2';
+    await vi.advanceTimersByTimeAsync(150);
+    expect(await authPromise).toEqual({
+      authenticated: true,
+      mode: 'native',
+      detail: '阿里云盘登录成功'
+    });
+    expect(driverAuthStore.map.get('aliyun')).toEqual({
+      accessToken: 'fresh_tok_2',
+      tokenType: 'Bearer'
+    });
+    expect(fakeWin.win.destroy).toHaveBeenCalledTimes(1);
+
+    // pan123.homeUrl is https://www.123pan.com/ while domains only has 123pan.com
+    const pan123Clear = vi.fn().mockResolvedValue(undefined);
+    const pan123Session = createFakeSession([]);
+    pan123Session.session.clearStorageData = pan123Clear;
+    driverAuthStore.map.set('pan123', { authorToken: 'old_p123' });
+    const pan123Win = createFakeWindow({
+      initialUrl: 'https://www.123pan.com/',
+      executeJavaScript: async () => ({ authorToken: 'new_p123' })
+    });
+    const pan123Manager = new AuthWindowManager({
+      gmStore,
+      driverAuthStore,
+      createWindow: vi.fn().mockReturnValue(pan123Win.win),
+      getSession: () => pan123Session.session,
+      tokenPollIntervalMs: 100
+    });
+    const pan123Res = await pan123Manager.authenticate('pan123', { force: true });
+    expect(pan123Res).toMatchObject({ authenticated: true, mode: 'native' });
+    expect(pan123Clear).toHaveBeenCalledWith({
+      origin: 'https://www.123pan.com',
+      storages: ['localstorage']
+    });
+    expect(pan123Clear).toHaveBeenCalledWith({
+      origin: 'https://123pan.com',
+      storages: ['localstorage']
+    });
+  });
+
+  it('HIGH #2: mcloud requires authorization cookie and does not settle on ORCHES-C-TOKEN alone', async () => {
+    vi.useFakeTimers();
+    const gmStore = createMemoryGmStore();
+    const fakeWin = createFakeWindow();
+    const createWindow = vi.fn().mockReturnValue(fakeWin.win);
+    const fakeSession = createFakeSession([
+      { name: 'ORCHES-C-TOKEN', value: 'only-orches', domain: '.139.com' }
+    ]);
+
+    const manager = new AuthWindowManager({
+      gmStore,
+      createWindow,
+      getSession: () => fakeSession.session,
+      cookieConfirmDelayMs: 300
+    });
+
+    const authPromise = manager.authenticate('mcloud');
+    await Promise.resolve();
+    await Promise.resolve();
+
+    // Existing ORCHES-C-TOKEN alone must NOT short-circuit or skip window
+    expect(createWindow).toHaveBeenCalledTimes(1);
+
+    // Updating ORCHES-C-TOKEN must NOT settle
+    fakeSession.emitChanged({
+      name: 'ORCHES-C-TOKEN',
+      value: 'updated-orches',
+      domain: '.139.com'
+    });
+    await vi.advanceTimersByTimeAsync(500);
+    expect(fakeWin.win.destroy).not.toHaveBeenCalled();
+
+    // Setting authorization cookie DOES settle after confirmation delay
+    fakeSession.emitChanged({
+      name: 'authorization',
+      value: 'real-mcloud-auth',
+      domain: '.139.com'
+    });
+    await vi.advanceTimersByTimeAsync(300);
+    expect(await authPromise).toEqual({
+      authenticated: true,
+      mode: 'native',
+      detail: '移动云盘登录成功'
+    });
+    expect(fakeWin.win.destroy).toHaveBeenCalledTimes(1);
+  });
+
+  it('MEDIUM #9: embeds synchronous HTTPS origin guard in capture script and picks best non-expired credential', () => {
+    const script = getTokenCaptureScript('aliyun', ['www.alipan.com', 'alipan.com']);
+    expect(script).toContain("location.protocol !== 'https:'");
+    expect(script).toContain('www.alipan.com');
+
+    // Simulate TOCTOU execution on an untrusted origin
+    const evilFn = new Function('location', 'localStorage', `return ${script};`);
+    const storage = {
+      length: 1,
+      key: () => 'token',
+      getItem: () => JSON.stringify({ access_token: 'secret', token_type: 'Bearer' })
+    };
+    expect(evilFn({ protocol: 'https:', hostname: 'alipan.com.evil.com' }, storage)).toBeNull();
+    expect(evilFn({ protocol: 'http:', hostname: 'www.alipan.com' }, storage)).toBeNull();
+    expect(evilFn({ protocol: 'https:', hostname: 'www.alipan.com' }, storage)).toBe(
+      JSON.stringify({ access_token: 'secret', token_type: 'Bearer' })
+    );
+
+    const nowMs = Date.parse('2026-06-01T00:00:00Z');
+    const xlRecord = parseCapturedTokenRecord(
+      'xunlei',
+      {
+        deviceId: 'dev_1',
+        credentialsList: [
+          JSON.stringify({
+            access_token: 'expired_tok',
+            expires_at: '2026-05-01T00:00:00Z'
+          }),
+          JSON.stringify({
+            access_token: 'sooner_tok',
+            expires_at: '2026-06-10T00:00:00Z'
+          }),
+          JSON.stringify({
+            access_token: 'latest_tok',
+            expires_at: '2026-07-01T00:00:00Z'
+          })
+        ],
+        captchaList: [
+          JSON.stringify({ token: 'old_cap', expires_at: '2026-05-01T00:00:00Z' }),
+          JSON.stringify({ token: 'best_cap', expires_at: '2026-07-01T00:00:00Z' }),
+          JSON.stringify({ token: 'mid_cap', expires_at: '2026-06-15T00:00:00Z' })
+        ]
+      },
+      nowMs
+    );
+    expect(xlRecord).toMatchObject({
+      accessToken: 'latest_tok',
+      captchaToken: 'best_cap'
+    });
+
+    const gyRecord = parseCapturedTokenRecord(
+      'guangya',
+      {
+        credentialsList: [
+          JSON.stringify({ access_token: 'gy_expired', expiresAt: nowMs - 10_000 }),
+          JSON.stringify({ access_token: 'gy_best', expiresAt: nowMs + 60_000 }),
+          JSON.stringify({ access_token: 'gy_shorter', expiresAt: nowMs + 10_000 })
+        ]
+      },
+      nowMs
+    );
+    expect(gyRecord).toMatchObject({ accessToken: 'gy_best' });
   });
 });

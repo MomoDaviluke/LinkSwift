@@ -16,6 +16,25 @@ export interface WebDavDraft {
   hasExistingPassword?: boolean;
 }
 
+const DIR_ID_DRIVER_IDS = new Set([
+  'quark',
+  'uc',
+  'aliyun',
+  'pan123',
+  'tcloud',
+  'mcloud',
+  'xunlei',
+  'guangya'
+]);
+
+export function driverUsesDirId(driverId: string): boolean {
+  return DIR_ID_DRIVER_IDS.has(driverId);
+}
+
+export function normalizeBreadcrumbDirId(dirId: string | undefined): string | undefined {
+  return dirId && dirId.length > 0 ? dirId : undefined;
+}
+
 export function toggleEntrySelection(
   selectedIds: ReadonlySet<string>,
   entryId: string

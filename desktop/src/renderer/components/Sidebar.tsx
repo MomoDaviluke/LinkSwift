@@ -27,7 +27,7 @@ import type {
 import { partitionPans, normalizeHexColor } from '../hubHelpers';
 import type { ViewMode } from '../store/useAppStore';
 
-const FALLBACK_NATIVE_PANS: ReadonlySet<PanId> = new Set<PanId>(['baidu', 'quark', 'lanzou']);
+const FALLBACK_NATIVE_PANS: ReadonlySet<PanId> = new Set<PanId>(PANS.map((pan) => pan.id));
 
 export interface SidebarProps {
   viewMode: ViewMode;

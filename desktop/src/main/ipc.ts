@@ -157,6 +157,7 @@ const MAX_DRIVER_ID_LENGTH = 128;
 const MAX_MOUNT_ID_LENGTH = 64;
 const MAX_LIST_PATH_LENGTH = 1024;
 const MAX_DIR_ID_LENGTH = 128;
+const MAX_CURSOR_LENGTH = 512;
 const MAX_QUERY_LENGTH = 256;
 const MAX_SHARE_URL_LENGTH = 2048;
 const MAX_SHARE_PASSWORD_LENGTH = 32;
@@ -230,6 +231,19 @@ function sanitizeListDirOptions(raw: unknown): NativeListDirOptions {
       throw new Error('页码参数无效');
     }
     options.page = Math.floor(raw.page);
+  }
+  if (raw.cursor !== undefined) {
+    if (
+      typeof raw.cursor !== 'string' ||
+      raw.cursor.length > MAX_CURSOR_LENGTH ||
+      CONTROL_CHARS_RE.test(raw.cursor)
+    ) {
+      throw new Error('分页游标参数无效');
+    }
+    const trimmedCursor = raw.cursor.trim();
+    if (trimmedCursor) {
+      options.cursor = trimmedCursor;
+    }
   }
   if (raw.pageSize !== undefined) {
     if (typeof raw.pageSize !== 'number' || !Number.isFinite(raw.pageSize) || raw.pageSize < 1) {

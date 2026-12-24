@@ -56,6 +56,22 @@ export interface ResolvedDownloadLink {
   panId?: PanId;
 }
 
+export interface DriverFetchResponse {
+  ok: boolean;
+  status: number;
+  json(): Promise<unknown>;
+}
+
+export type DriverFetch = (
+  input: string,
+  init?: {
+    method?: string;
+    headers?: Record<string, string>;
+    body?: string;
+    signal?: AbortSignal;
+  }
+) => Promise<DriverFetchResponse>;
+
 export interface PanDriver {
   readonly id: string;
   readonly panId?: PanId;

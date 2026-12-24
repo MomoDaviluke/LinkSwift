@@ -502,6 +502,12 @@ describe('driver and webdav IPC security', () => {
         'proxy-authorization': 'Bearer proxy-secret',
         Cookie: '__pus=secret-cookie',
         'Set-Cookie': 'sid=secret',
+        'X-Captcha-Token': 'captcha-secret',
+        'X-Device-Id': 'device-secret',
+        Accesstoken: 'tcloud-access-secret',
+        LoginUuid: 'pan123-uuid-secret',
+        'mcloud-sign': 'mcloud-sign-secret',
+        Signature: 'tcloud-sig-secret',
         'User-Agent': 'LinkSwift/2.0',
         Referer: 'https://pan.quark.cn/'
       };
@@ -772,6 +778,25 @@ describe('driver and webdav IPC security', () => {
 
       await harness.call('driver:list-dir', 'baidu', { pageSize: 9999 });
       expect(listDirSpy).toHaveBeenCalledWith({ pageSize: 200 });
+
+      // Cursor validation: trims valid cursor, omits empty/whitespace, rejects invalid types/control chars/oversized
+      listDirSpy.mockClear();
+      await harness.call('driver:list-dir', 'baidu', { cursor: '  next-page-token-123  ' });
+      expect(listDirSpy).toHaveBeenCalledWith({ cursor: 'next-page-token-123' });
+
+      listDirSpy.mockClear();
+      await harness.call('driver:list-dir', 'baidu', { cursor: '   ' });
+      expect(listDirSpy).toHaveBeenCalledWith({});
+
+      await expect(
+        harness.call('driver:list-dir', 'baidu', { cursor: 'bad\ncursor' })
+      ).rejects.toThrow(/分页游标参数无效/);
+      await expect(
+        harness.call('driver:list-dir', 'baidu', { cursor: 'a'.repeat(513) })
+      ).rejects.toThrow(/分页游标参数无效/);
+      await expect(
+        harness.call('driver:list-dir', 'baidu', { cursor: 12345 })
+      ).rejects.toThrow(/分页游标参数无效/);
 
       await harness.call('driver:download-entries', 'baidu', [
         {

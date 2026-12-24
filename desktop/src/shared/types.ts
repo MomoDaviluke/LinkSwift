@@ -350,7 +350,7 @@ export interface LanzouDirectLinkResult {
 
 export type DriverMode = 'native' | 'compat-web';
 
-export type DriverAuthKind = 'oauth' | 'cookie' | 'basic' | 'none';
+export type DriverAuthKind = 'oauth' | 'cookie' | 'token' | 'basic' | 'none';
 
 export interface DriverCapabilities {
   browse: boolean;
@@ -398,6 +398,7 @@ export interface NativeListDirOptions {
   path?: string;
   dirId?: string;
   page?: number;
+  cursor?: string;
   pageSize?: number;
   orderBy?: 'name' | 'time' | 'size';
   orderDir?: 'asc' | 'desc';
@@ -412,6 +413,7 @@ export interface NativeListDirResult {
   items: NativeFileEntry[];
   hasMore: boolean;
   nextPage?: number;
+  nextCursor?: string;
 }
 
 export interface NativeShareResolveResult {

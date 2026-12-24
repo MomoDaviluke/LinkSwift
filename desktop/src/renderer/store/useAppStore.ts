@@ -35,7 +35,7 @@ import type {
 
 export type ViewMode = 'hub' | 'pan' | 'webdav' | 'downloads' | 'settings';
 
-const DEFAULT_NATIVE_PANS: ReadonlySet<PanId> = new Set<PanId>(['baidu', 'quark', 'lanzou']);
+const DEFAULT_NATIVE_PANS: ReadonlySet<PanId> = new Set<PanId>(PANS.map((pan) => pan.id));
 
 function resolvePanDisplayMode(
   panId: PanId,

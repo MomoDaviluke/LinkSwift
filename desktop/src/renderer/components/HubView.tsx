@@ -22,7 +22,7 @@ import {
   X
 } from 'lucide-react';
 import { formatBytes, formatSpeed, sanitizeFilename } from '../../shared/format';
-import { detectShareLink, getPanMeta } from '../../shared/pans';
+import { detectShareLink, getPanMeta, PANS } from '../../shared/pans';
 import type {
   AppConfig,
   DownloadTaskSnapshot,
@@ -43,7 +43,7 @@ import {
   resolveLedgerPrimaryAction
 } from '../hubHelpers';
 
-const FALLBACK_NATIVE_PANS: ReadonlySet<PanId> = new Set<PanId>(['baidu', 'quark', 'lanzou']);
+const FALLBACK_NATIVE_PANS: ReadonlySet<PanId> = new Set<PanId>(PANS.map((pan) => pan.id));
 
 export interface HubViewProps {
   config: AppConfig | null;

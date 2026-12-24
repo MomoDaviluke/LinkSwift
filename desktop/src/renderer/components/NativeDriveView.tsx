@@ -34,8 +34,10 @@ import type {
 } from '../../shared/types';
 import {
   computeSelectedTotalBytes,
+  driverUsesDirId,
   getSelectedDownloadableEntries,
   mergePaginatedEntries,
+  normalizeBreadcrumbDirId,
   popBreadcrumbTo,
   pushDirBreadcrumb,
   selectAllDownloadable,
@@ -103,7 +105,9 @@ export function NativeDriveView({
   refreshKey
 }: NativeDriveViewProps) {
   const requiresAuth =
-    capabilities.authKind === 'oauth' || capabilities.authKind === 'cookie';
+    capabilities.authKind === 'oauth' ||
+    capabilities.authKind === 'cookie' ||
+    capabilities.authKind === 'token';
   const isShareOnly = capabilities.shareResolve && !capabilities.browse;
 
   const [authChecking, setAuthChecking] = useState(requiresAuth);
@@ -118,6 +122,7 @@ export function NativeDriveView({
   const [currentDirId, setCurrentDirId] = useState<string | undefined>(undefined);
   const [hasMore, setHasMore] = useState(false);
   const [nextPage, setNextPage] = useState<number | undefined>(undefined);
+  const [nextCursor, setNextCursor] = useState<string | undefined>(undefined);
 
   const [searchInput, setSearchInput] = useState('');
   const [activeQuery, setActiveQuery] = useState('');
@@ -156,6 +161,7 @@ export function NativeDriveView({
   orderDirRef.current = orderDir;
   const activeQueryRef = useRef(activeQuery);
   activeQueryRef.current = activeQuery;
+  const preSearchBreadcrumbsRef = useRef<NativeBreadcrumb[] | null>(null);
   const sharePwdInputRef = useRef<HTMLInputElement | null>(null);
   const selectAllRef = useRef<HTMLInputElement | null>(null);
 
@@ -175,6 +181,7 @@ export function NativeDriveView({
       orderBy?: OrderBy;
       orderDir?: OrderDir;
       page?: number;
+      cursor?: string;
       append?: boolean;
       overrideBreadcrumbs?: NativeBreadcrumb[];
     }) => {
@@ -195,6 +202,9 @@ export function NativeDriveView({
         setLoading(true);
         setError(null);
         setSelectedIds(new Set());
+        setHasMore(false);
+        setNextPage(undefined);
+        setNextCursor(undefined);
       }
 
       try {
@@ -202,6 +212,7 @@ export function NativeDriveView({
           path: targetPath,
           ...(targetDirId ? { dirId: targetDirId } : {}),
           ...(opts.page ? { page: opts.page } : {}),
+          ...(opts.cursor ? { cursor: opts.cursor } : {}),
           ...(targetQuery ? { query: targetQuery } : {}),
           orderBy: targetOrderBy,
           orderDir: targetOrderDir
@@ -219,7 +230,20 @@ export function NativeDriveView({
             setCurrentDirId(targetDirId ?? result.dirId);
           }
           if (opts.overrideBreadcrumbs && opts.overrideBreadcrumbs.length > 0) {
-            setBreadcrumbs(opts.overrideBreadcrumbs);
+            const isDefaultRootPlaceholder =
+              opts.overrideBreadcrumbs.length === 1 &&
+              opts.overrideBreadcrumbs[0] === DEFAULT_ROOT_CRUMB;
+            if (
+              isDefaultRootPlaceholder &&
+              !targetQuery &&
+              !targetDirId &&
+              result.breadcrumbs &&
+              result.breadcrumbs.length > 0
+            ) {
+              setBreadcrumbs(result.breadcrumbs);
+            } else {
+              setBreadcrumbs(opts.overrideBreadcrumbs);
+            }
           } else if (targetQuery) {
             setBreadcrumbs([
               DEFAULT_ROOT_CRUMB,
@@ -233,6 +257,7 @@ export function NativeDriveView({
         }
         setHasMore(Boolean(result.hasMore));
         setNextPage(result.nextPage);
+        setNextCursor(result.nextCursor);
         setError(null);
       } catch (err) {
         if (!mountedRef.current || reqSeqRef.current !== seq || driverIdRef.current !== targetDriverId) {
@@ -244,6 +269,7 @@ export function NativeDriveView({
           setItems([]);
           setHasMore(false);
           setNextPage(undefined);
+          setNextCursor(undefined);
         }
       } finally {
         if (mountedRef.current && reqSeqRef.current === seq) {
@@ -264,11 +290,14 @@ export function NativeDriveView({
     setCurrentDirId(undefined);
     setHasMore(false);
     setNextPage(undefined);
+    setNextCursor(undefined);
     setSelectedIds(new Set());
     setDownloadBusyIds(new Set());
     setBatchDownloading(false);
     setSearchInput('');
     setActiveQuery('');
+    activeQueryRef.current = '';
+    preSearchBreadcrumbsRef.current = null;
     setError(null);
     setLoading(false);
     setLoadingMore(false);
@@ -378,6 +407,10 @@ export function NativeDriveView({
       setAuthenticating(false);
       setAuthStatus(status);
       if (status.authenticated) {
+        setSearchInput('');
+        setActiveQuery('');
+        activeQueryRef.current = '';
+        preSearchBreadcrumbsRef.current = null;
         onShowToast({ level: 'success', text: `${title} 授权成功` });
         await loadDirectory({
           path: '/',
@@ -414,6 +447,7 @@ export function NativeDriveView({
       setCurrentDirId(undefined);
       setHasMore(false);
       setNextPage(undefined);
+      setNextCursor(undefined);
       setError(null);
       setAuthenticating(false);
       setLoading(false);
@@ -421,6 +455,7 @@ export function NativeDriveView({
       setSearchInput('');
       setActiveQuery('');
       activeQueryRef.current = '';
+      preSearchBreadcrumbsRef.current = null;
       setAuthStatus({ authenticated: false, mode: 'native' });
       onShowToast({ level: 'info', text: `已退出 ${title} 原生授权` });
     } catch (err) {
@@ -430,8 +465,7 @@ export function NativeDriveView({
   };
 
   const handleEnterFolder = (entry: NativeFileEntry) => {
-    const usesDirId = driverId === 'quark';
-    if (usesDirId) {
+    if (driverUsesDirId(driverId)) {
       const baseTrail = activeQueryRef.current ? [DEFAULT_ROOT_CRUMB] : breadcrumbsRef.current;
       const nextTrail = pushDirBreadcrumb(baseTrail, entry);
       void loadDirectory({
@@ -449,6 +483,7 @@ export function NativeDriveView({
     }
     setActiveQuery('');
     activeQueryRef.current = '';
+    preSearchBreadcrumbsRef.current = null;
     setSearchInput('');
   };
 
@@ -456,10 +491,12 @@ export function NativeDriveView({
     const nextTrail = popBreadcrumbTo(breadcrumbsRef.current, index);
     const target = nextTrail[nextTrail.length - 1] ?? DEFAULT_ROOT_CRUMB;
     setActiveQuery('');
+    activeQueryRef.current = '';
+    preSearchBreadcrumbsRef.current = null;
     setSearchInput('');
     void loadDirectory({
       path: target.path || '/',
-      dirId: target.dirId,
+      dirId: index === 0 ? normalizeBreadcrumbDirId(target.dirId) : target.dirId,
       query: '',
       overrideBreadcrumbs: nextTrail
     });
@@ -467,12 +504,21 @@ export function NativeDriveView({
 
   const handleGoUp = () => {
     if (activeQuery) {
+      const savedTrail = preSearchBreadcrumbsRef.current;
+      preSearchBreadcrumbsRef.current = null;
       setActiveQuery('');
+      activeQueryRef.current = '';
       setSearchInput('');
       void loadDirectory({
         path: currentPath,
         dirId: currentDirId,
-        query: ''
+        query: '',
+        overrideBreadcrumbs:
+          savedTrail && savedTrail.length > 0
+            ? savedTrail
+            : currentPath === '/' && !currentDirId
+              ? [DEFAULT_ROOT_CRUMB]
+              : breadcrumbs
       });
       return;
     }
@@ -487,33 +533,59 @@ export function NativeDriveView({
       }
       return;
     }
+    const query = activeQueryRef.current || activeQuery;
     void loadDirectory({
       path: currentPath,
-      dirId: currentDirId,
-      query: activeQuery,
-      overrideBreadcrumbs: activeQuery ? undefined : breadcrumbs
+      dirId: query && driverUsesDirId(driverId) ? undefined : currentDirId,
+      query,
+      overrideBreadcrumbs: query ? undefined : breadcrumbs
     });
   };
 
   const handleSearchSubmit = () => {
     const trimmed = searchInput.trim();
+    const wasSearching = Boolean(activeQueryRef.current);
+    let restoreTrail: NativeBreadcrumb[] | undefined;
+    if (trimmed && !wasSearching) {
+      preSearchBreadcrumbsRef.current = breadcrumbsRef.current;
+    } else if (!trimmed && wasSearching) {
+      restoreTrail = preSearchBreadcrumbsRef.current ?? undefined;
+      preSearchBreadcrumbsRef.current = null;
+    }
     setActiveQuery(trimmed);
+    activeQueryRef.current = trimmed;
     void loadDirectory({
-      path: trimmed ? currentPath : currentPath,
-      dirId: trimmed ? undefined : currentDirId,
-      query: trimmed
+      path: currentPath,
+      dirId: trimmed && driverUsesDirId(driverId) ? undefined : currentDirId,
+      query: trimmed,
+      overrideBreadcrumbs:
+        trimmed
+          ? undefined
+          : restoreTrail && restoreTrail.length > 0
+            ? restoreTrail
+            : currentPath === '/' && !currentDirId
+              ? [DEFAULT_ROOT_CRUMB]
+              : breadcrumbs
     });
   };
 
   const handleClearSearch = () => {
     setSearchInput('');
     if (activeQuery) {
+      const savedTrail = preSearchBreadcrumbsRef.current;
+      preSearchBreadcrumbsRef.current = null;
       setActiveQuery('');
+      activeQueryRef.current = '';
       void loadDirectory({
         path: currentPath,
         dirId: currentDirId,
         query: '',
-        overrideBreadcrumbs: currentPath === '/' && !currentDirId ? [DEFAULT_ROOT_CRUMB] : undefined
+        overrideBreadcrumbs:
+          savedTrail && savedTrail.length > 0
+            ? savedTrail
+            : currentPath === '/' && !currentDirId
+              ? [DEFAULT_ROOT_CRUMB]
+              : breadcrumbs
       });
     }
   };
@@ -521,13 +593,14 @@ export function NativeDriveView({
   const handleOrderByChange = (nextOrderBy: OrderBy) => {
     setOrderBy(nextOrderBy);
     if (!isShareOnly) {
+      const query = activeQueryRef.current || activeQuery;
       void loadDirectory({
         path: currentPath,
-        dirId: currentDirId,
-        query: activeQuery,
+        dirId: query && driverUsesDirId(driverId) ? undefined : currentDirId,
+        query,
         orderBy: nextOrderBy,
         orderDir,
-        overrideBreadcrumbs: activeQuery ? undefined : breadcrumbs
+        overrideBreadcrumbs: query ? undefined : breadcrumbs
       });
     }
   };
@@ -536,24 +609,27 @@ export function NativeDriveView({
     const nextDir: OrderDir = orderDir === 'asc' ? 'desc' : 'asc';
     setOrderDir(nextDir);
     if (!isShareOnly) {
+      const query = activeQueryRef.current || activeQuery;
       void loadDirectory({
         path: currentPath,
-        dirId: currentDirId,
-        query: activeQuery,
+        dirId: query && driverUsesDirId(driverId) ? undefined : currentDirId,
+        query,
         orderBy,
         orderDir: nextDir,
-        overrideBreadcrumbs: activeQuery ? undefined : breadcrumbs
+        overrideBreadcrumbs: query ? undefined : breadcrumbs
       });
     }
   };
 
   const handleLoadMore = () => {
-    if (!hasMore || loadingMore || loading || !nextPage) return;
+    if (!hasMore || loadingMore || loading || (nextPage === undefined && !nextCursor)) return;
+    const query = activeQueryRef.current || activeQuery;
     void loadDirectory({
       path: currentPath,
-      dirId: currentDirId,
-      query: activeQuery,
-      page: nextPage,
+      dirId: query && driverUsesDirId(driverId) ? undefined : currentDirId,
+      query,
+      ...(nextPage !== undefined ? { page: nextPage } : {}),
+      ...(nextCursor ? { cursor: nextCursor } : {}),
       append: true
     });
   };
@@ -1203,7 +1279,7 @@ export function NativeDriveView({
               );
             })}
 
-            {hasMore && (
+            {hasMore && (nextPage !== undefined || Boolean(nextCursor)) && (
               <div className="nd-pagination">
                 <button
                   type="button"
