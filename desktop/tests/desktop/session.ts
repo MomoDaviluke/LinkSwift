@@ -4,9 +4,11 @@ import { globalAgent as http } from 'node:http';
 import { globalAgent as https } from 'node:https';
 import { join } from 'node:path';
 import { app, BrowserWindow, session } from 'electron';
+import { createDriverFetch } from '../../src/main/drivers/driver-fetch';
 import type { IDownloadEngine } from '../../src/main/download/engine-interface';
 import { UtilityDownloadEngineProxy } from '../../src/main/download/utility-engine-proxy';
 import { registerIpcHandlers, type RegisterIpcDeps } from '../../src/main/ipc';
+import { createPanSessionCookieBridge, PAN_SESSION_PARTITION } from '../../src/main/pan/view-manager';
 import { ConfigStore, resolveEffectiveSpeedLimitBps } from '../../src/main/store/config-store';
 import { GMStore } from '../../src/main/store/gm-store';
 import { exercise } from './controls';
@@ -18,7 +20,7 @@ const stage = process.env.LINKSWIFT_QA_STAGE;
 const port = Number(process.env.LINKSWIFT_QA_PORT);
 const result = join(root, stage === 'pause' ? 'pause.json' : 'resume.json');
 
-async function run(): Promise<{ workerPid: number }> {
+async function run(): Promise<{ workerPid: number; driverFetchVerified: boolean }> {
   assert(stage === 'pause' || stage === 'resume');
   assert(Number.isInteger(port) && port > 0 && port <= 65535);
   app.setPath('userData', profile);
@@ -26,7 +28,7 @@ async function run(): Promise<{ workerPid: number }> {
   app.setPath('downloads', downloads);
   if (stage === 'pause') app.commandLine.appendSwitch('force-prefers-reduced-motion');
   app.commandLine.appendSwitch('disable-background-networking');
-  app.commandLine.appendSwitch('host-resolver-rules', 'MAP * ~NOTFOUND');
+  app.commandLine.appendSwitch('host-resolver-rules', 'MAP * ~NOTFOUND, EXCLUDE 127.0.0.1');
 
   // Chromium may load the local shell only. The production download engine runs
   // in an isolated Electron utilityProcess using node:http(s); constrain the main
@@ -46,8 +48,12 @@ async function run(): Promise<{ workerPid: number }> {
     throw new Error('No HTTPS in this test');
   };
   await app.whenReady();
+  const driverFetchPrefix = `http://127.0.0.1:${port}/driver-fetch-`;
   session.defaultSession.webRequest.onBeforeRequest(({ url }, done) => {
-    const cancel = !url.startsWith('file:') && !url.startsWith('data:');
+    const cancel =
+      !url.startsWith('file:') &&
+      !url.startsWith('data:') &&
+      !url.startsWith(driverFetchPrefix);
     if (cancel) blocked++;
     done({ cancel });
   });
@@ -130,8 +136,13 @@ async function run(): Promise<{ workerPid: number }> {
     sendToast: toast => mainWindow.webContents.send('app:toast', toast)
   });
   let workerPid: number | null = null;
+  let driverFetchVerified = false;
   try {
-    if (stage === 'resume') await checkPreview();
+    if (stage === 'resume') {
+      await checkDriverFetchCookieIsolation(port);
+      driverFetchVerified = true;
+      await checkPreview();
+    }
     await mainWindow.loadFile(join(__dirname, '../renderer/index.html'));
     const args = JSON.stringify([stage, 'http://127.0.0.1:' + port]);
     await mainWindow.webContents.executeJavaScript('(' + exercise.toString() + ')(...' + args + ')');
@@ -157,16 +168,143 @@ async function run(): Promise<{ workerPid: number }> {
   }
   assert.equal(blocked, 0, 'Unexpected network access attempted');
   assert(typeof workerPid === 'number' && workerPid > 0, 'Missing utilityProcess workerPid');
-  return { workerPid };
+  return { workerPid, driverFetchVerified };
 }
 
-run().then(({ workerPid }) => {
-  writeFileSync(result, JSON.stringify({ ok: true, pid: process.pid, workerPid }));
+run().then(({ workerPid, driverFetchVerified }) => {
+  writeFileSync(result, JSON.stringify({ ok: true, pid: process.pid, workerPid, driverFetchVerified }));
   app.exit(0);
 }).catch(error => {
   writeFileSync(result, JSON.stringify({ ok: false, error: String(error?.stack || error) }));
   app.exit(1);
 });
+
+async function checkDriverFetchCookieIsolation(fixturePort: number): Promise<void> {
+  const baseUrl = `http://127.0.0.1:${fixturePort}/`;
+  const checkUrl = `http://127.0.0.1:${fixturePort}/driver-fetch-cookie-check`;
+  const redirectUrl = `http://127.0.0.1:${fixturePort}/driver-fetch-redirect`;
+  const manualOkUrl = `http://127.0.0.1:${fixturePort}/driver-fetch-manual-ok`;
+  const expectedRedirectLocation = `http://127.0.0.1:${fixturePort}/driver-fetch-redirect-target`;
+
+  // 1. Seed defaultSession with a poison cookie to prove neither net.fetch nor net.request leaks it.
+  await session.defaultSession.cookies.set({
+    url: baseUrl,
+    name: '__puus',
+    value: 'stale_default_jar',
+    path: '/'
+  });
+  const seededDefault = await session.defaultSession.cookies.get({ url: baseUrl, name: '__puus' });
+  assert.equal(seededDefault.length, 1);
+  assert.equal(seededDefault[0].value, 'stale_default_jar');
+
+  const panSession = session.fromPartition(PAN_SESSION_PARTITION);
+  const panCookieBridge = createPanSessionCookieBridge(panSession);
+  const persistedCalls: Array<{ url: string; headers: string[] }> = [];
+
+  const driverFetch = createDriverFetch({
+    persistSetCookies: async (targetUrl, setCookieHeaders) => {
+      persistedCalls.push({ url: targetUrl, headers: [...setCookieHeaders] });
+      await panCookieBridge.applySetCookie(targetUrl, setCookieHeaders);
+    },
+    shouldPersistCookiesForUrl: () => true
+  });
+
+  // 2. Normal net.fetch path: credentials: 'omit' must send explicit Cookie/User-Agent,
+  //    forward Set-Cookie to persistSetCookies/panSession, and keep defaultSession isolated.
+  const res = await driverFetch(checkUrl, {
+    method: 'GET',
+    headers: {
+      Cookie: '__puus=real_pan_cookie',
+      'User-Agent': 'QuarkPC/6.9.7.761'
+    }
+  });
+  assert.equal(res.status, 200);
+  assert.equal(res.ok, true);
+  const body = (await res.json()) as {
+    ok: boolean;
+    receivedCookie: string | null;
+    receivedUserAgent: string | null;
+  };
+  assert.equal(body.ok, true);
+  assert.equal(body.receivedCookie, '__puus=real_pan_cookie');
+  assert.equal(body.receivedUserAgent, 'QuarkPC/6.9.7.761');
+
+  assert.equal(persistedCalls.length, 1);
+  assert.equal(persistedCalls[0].url, checkUrl);
+  assert.deepEqual(persistedCalls[0].headers, ['__puus=rotated_value; Path=/; HttpOnly']);
+
+  const panCookiesAfterFetch = await panSession.cookies.get({ url: baseUrl, name: '__puus' });
+  assert.equal(panCookiesAfterFetch.length, 1);
+  assert.equal(panCookiesAfterFetch[0].value, 'rotated_value');
+  assert.equal(panCookiesAfterFetch[0].httpOnly, true);
+
+  const defaultCookiesAfterFetch = await session.defaultSession.cookies.get({
+    url: baseUrl,
+    name: '__puus'
+  });
+  assert.equal(defaultCookiesAfterFetch.length, 1);
+  assert.equal(defaultCookiesAfterFetch[0].value, 'stale_default_jar');
+
+  // 3. Manual redirect path (302): useSessionCookies: false must return 302 + Location,
+  //    send explicit Cookie (never stale_default_jar), not follow redirect, and keep defaultSession isolated.
+  //    Note: Electron 34's Chromium SimpleURLLoader strips Set-Cookie from ClientRequest's 'redirect'
+  //    event responseHeaders (regardless of useSessionCookies), whereas 200 'response' events retain it.
+  const redirectRes = await driverFetch(redirectUrl, {
+    method: 'GET',
+    redirect: 'manual',
+    headers: {
+      Cookie: '__puus=real_pan_cookie',
+      'User-Agent': 'QuarkPC/6.9.7.761'
+    }
+  });
+  assert.equal(redirectRes.status, 302);
+  assert.equal(redirectRes.ok, false);
+  assert.equal(redirectRes.headers?.get('location'), expectedRedirectLocation);
+
+  const defaultCookiesAfterRedirect = await session.defaultSession.cookies.get({
+    url: baseUrl,
+    name: '__puus'
+  });
+  assert.equal(defaultCookiesAfterRedirect.length, 1);
+  assert.equal(defaultCookiesAfterRedirect[0].value, 'stale_default_jar');
+
+  // 4. Manual redirect path (200 response): verifies net.request 'response' event DOES expose
+  //    Set-Cookie, forwards it to persistSetCookies/panSession, and keeps defaultSession isolated.
+  const manualOkRes = await driverFetch(manualOkUrl, {
+    method: 'GET',
+    redirect: 'manual',
+    headers: {
+      Cookie: '__puus=real_pan_cookie',
+      'User-Agent': 'QuarkPC/6.9.7.761'
+    }
+  });
+  assert.equal(manualOkRes.status, 200);
+  assert.equal(manualOkRes.ok, true);
+  const manualOkBody = (await manualOkRes.json()) as {
+    ok: boolean;
+    receivedCookie: string | null;
+    receivedUserAgent: string | null;
+  };
+  assert.equal(manualOkBody.ok, true);
+  assert.equal(manualOkBody.receivedCookie, '__puus=real_pan_cookie');
+  assert.equal(manualOkBody.receivedUserAgent, 'QuarkPC/6.9.7.761');
+
+  assert.equal(persistedCalls.length, 2);
+  assert.equal(persistedCalls[1].url, manualOkUrl);
+  assert.deepEqual(persistedCalls[1].headers, ['__puus=manual_ok_rotated; Path=/; HttpOnly']);
+
+  const panCookiesAfterManualOk = await panSession.cookies.get({ url: baseUrl, name: '__puus' });
+  assert.equal(panCookiesAfterManualOk.length, 1);
+  assert.equal(panCookiesAfterManualOk[0].value, 'manual_ok_rotated');
+  assert.equal(panCookiesAfterManualOk[0].httpOnly, true);
+
+  const defaultCookiesAfterManualOk = await session.defaultSession.cookies.get({
+    url: baseUrl,
+    name: '__puus'
+  });
+  assert.equal(defaultCookiesAfterManualOk.length, 1);
+  assert.equal(defaultCookiesAfterManualOk[0].value, 'stale_default_jar');
+}
 
 async function checkPreview() {
   const preview = new BrowserWindow({

@@ -24,9 +24,63 @@ const samples = new Map([
   ['resume.bin', sample(71)], ['expiring.bin', sample(83)], ['retry.bin', sample(97)]
 ]);
 const requests = [];
+const driverFetchRequests = [];
 let stage = 'pause';
 let retryFailed = false;
 const fixture = createServer((req, res) => {
+  if (req.method === 'GET' && req.url === '/driver-fetch-cookie-check') {
+    const receivedCookie = req.headers.cookie ?? null;
+    const receivedUserAgent = req.headers['user-agent'] ?? null;
+    driverFetchRequests.push({
+      path: req.url,
+      cookie: receivedCookie,
+      userAgent: receivedUserAgent
+    });
+    res.writeHead(200, {
+      'Content-Type': 'application/json',
+      'Set-Cookie': '__puus=rotated_value; Path=/; HttpOnly'
+    });
+    res.end(JSON.stringify({ ok: true, receivedCookie, receivedUserAgent }));
+    return;
+  }
+  if (req.method === 'GET' && req.url === '/driver-fetch-redirect') {
+    driverFetchRequests.push({
+      path: req.url,
+      cookie: req.headers.cookie ?? null,
+      userAgent: req.headers['user-agent'] ?? null
+    });
+    res.writeHead(302, {
+      Location: 'http://127.0.0.1:' + fixture.address().port + '/driver-fetch-redirect-target',
+      'Set-Cookie': '__puus=redirect_rotated_value; Path=/; HttpOnly'
+    });
+    res.end();
+    return;
+  }
+  if (req.method === 'GET' && req.url === '/driver-fetch-redirect-target') {
+    driverFetchRequests.push({
+      path: req.url,
+      cookie: req.headers.cookie ?? null,
+      userAgent: req.headers['user-agent'] ?? null
+    });
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ unexpected: true }));
+    return;
+  }
+  if (req.method === 'GET' && req.url === '/driver-fetch-manual-ok') {
+    const receivedCookie = req.headers.cookie ?? null;
+    const receivedUserAgent = req.headers['user-agent'] ?? null;
+    driverFetchRequests.push({
+      path: req.url,
+      cookie: receivedCookie,
+      userAgent: receivedUserAgent
+    });
+    res.writeHead(200, {
+      'Content-Type': 'application/json',
+      'Set-Cookie': '__puus=manual_ok_rotated; Path=/; HttpOnly'
+    });
+    res.end(JSON.stringify({ ok: true, receivedCookie, receivedUserAgent }));
+    return;
+  }
   const match = /^bytes=(\d+)-(\d+)$/.exec(req.headers.range ?? '');
   const start = Number(match?.[1]);
   const end = Number(match?.[2]);
@@ -81,6 +135,9 @@ async function launch() {
   const receipt = await json(path);
   assert(receipt.ok, receipt.error);
   assert.equal(code, 0);
+  if (stage === 'resume') {
+    assert.equal(receipt.driverFetchVerified, true, 'Expected driver-fetch cookie isolation receipt');
+  }
   console.log(stage + ': Electron PID ' + receipt.pid + ', real shell controls and download IPC passed');
   return json(join(profile, 'downloads.json'));
 }
@@ -169,6 +226,24 @@ try {
     console.log(task.filename + ': SHA-256 ' + digest);
   }
   assert.deepEqual((await readdir(downloads)).sort(), ['expiring.bin', 'resume.bin', 'retry.bin']);
+  assert.deepEqual(driverFetchRequests, [
+    {
+      path: '/driver-fetch-cookie-check',
+      cookie: '__puus=real_pan_cookie',
+      userAgent: 'QuarkPC/6.9.7.761'
+    },
+    {
+      path: '/driver-fetch-redirect',
+      cookie: '__puus=real_pan_cookie',
+      userAgent: 'QuarkPC/6.9.7.761'
+    },
+    {
+      path: '/driver-fetch-manual-ok',
+      cookie: '__puus=real_pan_cookie',
+      userAgent: 'QuarkPC/6.9.7.761'
+    }
+  ]);
+  console.log('PASS: driver-fetch cookie isolation, User-Agent forwarding, manual 302, and Set-Cookie persistence verified in Electron.');
   console.log('PASS: restart, 410 renewal, 404 retry; distinct SHA-256s match, no leftover partials.');
 } finally {
   fixture.close();
