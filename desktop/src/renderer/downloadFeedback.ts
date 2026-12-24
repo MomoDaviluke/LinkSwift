@@ -11,6 +11,35 @@ export interface GigabitDiagnostics {
   throttleCount: string;
 }
 
+export interface ServerSpeedCapInfo {
+  perStreamKbps: number;
+  label: string;
+  hint: string;
+}
+
+const SERVER_SPEED_CAP_SP_PATTERN = /^[1-9]\d{0,4}$/;
+
+export function detectServerSpeedCap(
+  task: Pick<DownloadTaskSnapshot, 'panId' | 'url' | 'threads' | 'throttleCount'>
+): ServerSpeedCapInfo | null {
+  if (task.panId !== 'quark' || typeof task.url !== 'string') return null;
+  let parsed: URL;
+  try {
+    parsed = new URL(task.url);
+  } catch {
+    return null;
+  }
+  if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return null;
+  const rawSp = parsed.searchParams.get('sp')?.trim() ?? '';
+  if (!SERVER_SPEED_CAP_SP_PATTERN.test(rawSp)) return null;
+  const perStreamKbps = Number(rawSp);
+  return {
+    perStreamKbps,
+    label: `源站单流限速 ~${perStreamKbps} KB/s`,
+    hint: '夸克服务端按单连接限速（非会员或分享直链常见）；若为会员建议先转存个人盘再下，或将默认线程调至 64 提升并发叠加。'
+  };
+}
+
 export function formatGigabitDiagnostics(
   task: Pick<
     DownloadTaskSnapshot,

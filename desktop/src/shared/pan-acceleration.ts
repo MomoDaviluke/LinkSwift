@@ -27,7 +27,7 @@ const GUANGYA_DOWNLOAD_UA =
 
 export const PAN_ACCELERATION_POLICIES: Record<PanId, PanAccelerationPolicy> = {
   baidu: { panId: 'baidu', threads: 32, userAgent: 'pan.baidu.com' },
-  quark: { panId: 'quark', threads: 32, userAgent: QUARK_DOWNLOAD_UA },
+  quark: { panId: 'quark', threads: 48, userAgent: QUARK_DOWNLOAD_UA },
   aliyun: { panId: 'aliyun', threads: 32, referer: 'https://www.alipan.com/' },
   uc: {
     panId: 'uc',

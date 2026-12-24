@@ -26,7 +26,7 @@ import {
   sanitizeFilename
 } from '../../shared/format';
 import { getPanMeta, isHttpUrl } from '../../shared/pans';
-import { downloadIssueText, formatGigabitDiagnostics, renewalCode } from '../downloadFeedback';
+import { detectServerSpeedCap, downloadIssueText, formatGigabitDiagnostics, renewalCode } from '../downloadFeedback';
 import type {
   AppConfig,
   CommandFormat,
@@ -588,6 +588,7 @@ const TaskRow = memo(function TaskRow({
   const isSplitName = ext > 0 && task.filename.length - ext <= 10;
   const eta = task.status === 'downloading' ? formatEta(task.etaSeconds).replace('h ', '时').replace('m ', '分').replace('m','分').replace('s','秒') : '—';
   const gigabit = expanded ? formatGigabitDiagnostics(task) : null;
+  const serverCap = expanded ? detectServerSpeedCap(task) : null;
   const FileIcon = getFileIcon(task.filename);
   return (
     <article className="task-card" data-status={task.status} data-expanded={expanded}>
@@ -715,7 +716,15 @@ const TaskRow = memo(function TaskRow({
             <span>目标并发　{gigabit!.targetThreads}</span>
             <span>边缘节点　{gigabit!.endpointCount}</span>
             <span>风控降档　{gigabit!.throttleCount}</span>
+            {serverCap && (
+              <span className="diag-cap" title={serverCap.hint}>
+                {serverCap.label}
+              </span>
+            )}
           </div>
+          {serverCap && task.status === 'downloading' && (task.throttleCount ?? 0) === 0 && (
+            <div className="transfer-hint">{serverCap.hint}</div>
+          )}
           {task.segments.length > 0 && (
             <div
               className="seg-grid"

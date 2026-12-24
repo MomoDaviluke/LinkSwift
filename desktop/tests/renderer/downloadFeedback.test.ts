@@ -83,7 +83,7 @@ describe('download task recovery', () => {
   });
 });
 
-const { externalPushToast, formatGigabitDiagnostics } = await vi.importActual<{
+const { externalPushToast, formatGigabitDiagnostics, detectServerSpeedCap } = await vi.importActual<{
   externalPushToast: (
     target: ExternalPushTarget, result: ExternalPushResult
   ) => Omit<ToastMessage, 'id'>;
@@ -97,6 +97,13 @@ const { externalPushToast, formatGigabitDiagnostics } = await vi.importActual<{
     endpointCount: string;
     throttleCount: string;
   };
+  detectServerSpeedCap: (
+    task: Pick<DownloadTaskSnapshot, 'panId' | 'url' | 'threads' | 'throttleCount'>
+  ) => {
+    perStreamKbps: number;
+    label: string;
+    hint: string;
+  } | null;
 }>('../../src/renderer/downloadFeedback');
 
 describe('external downloader feedback', () => {
@@ -282,5 +289,62 @@ describe('SettingsView adaptive concurrency toggle', () => {
     expect(match?.[0]).toContain('aria-checked="false"');
     expect(match?.[0]).toContain('class="switch"');
     expect(match?.[0]).not.toContain('switch on');
+  });
+});
+
+describe('server speed-cap diagnostics', () => {
+  it('detects Quark sp=100 per-stream server cap and returns actionable hint without leaking URL secrets', () => {
+    const info = detectServerSpeedCap({
+      panId: 'quark',
+      url: 'https://dl-pc-zb.drive.quark.cn/path?sp=100&src_auth_key=TOP_SECRET_999&ork=SECRET_ORK',
+      threads: 32,
+      throttleCount: 0
+    });
+    expect(info).not.toBeNull();
+    expect(info!.perStreamKbps).toBe(100);
+    expect(info!.label).toBe('源站单流限速 ~100 KB/s');
+    expect(info!.hint).toContain('转存');
+    expect(info!.hint).toContain('会员');
+    expect(info!.hint).toContain('64');
+    for (const secret of ['TOP_SECRET_999', 'SECRET_ORK', 'src_auth_key', 'dl-pc-zb']) {
+      expect(info!.label).not.toContain(secret);
+      expect(info!.hint).not.toContain(secret);
+    }
+  });
+
+  it('returns null when sp is absent, zero, negative, non-numeric, oversized, malformed URL, or panId is not quark', () => {
+    const cases: Array<Pick<DownloadTaskSnapshot, 'panId' | 'url' | 'threads' | 'throttleCount'>> = [
+      { panId: 'quark', url: 'https://dl-pc-zb.drive.quark.cn/path?foo=bar', threads: 32, throttleCount: 0 },
+      { panId: 'quark', url: 'https://dl-pc-zb.drive.quark.cn/path?sp=0', threads: 32, throttleCount: 0 },
+      { panId: 'quark', url: 'https://dl-pc-zb.drive.quark.cn/path?sp=-5', threads: 32, throttleCount: 0 },
+      { panId: 'quark', url: 'https://dl-pc-zb.drive.quark.cn/path?sp=abc', threads: 32, throttleCount: 0 },
+      { panId: 'quark', url: 'https://dl-pc-zb.drive.quark.cn/path?sp=100000', threads: 32, throttleCount: 0 },
+      { panId: 'quark', url: 'not-a-url', threads: 32, throttleCount: 0 },
+      { panId: 'baidu', url: 'https://dl-pc-zb.drive.quark.cn/path?sp=100', threads: 32, throttleCount: 0 }
+    ];
+    for (const input of cases) {
+      expect(detectServerSpeedCap(input)).toBeNull();
+    }
+  });
+
+  it('works for valid small/medium positive integers (e.g. sp=200) and non-HTTP schemes return null', () => {
+    expect(
+      detectServerSpeedCap({
+        panId: 'quark',
+        url: 'javascript:alert(1)?sp=100',
+        threads: 32,
+        throttleCount: 0
+      })
+    ).toBeNull();
+
+    const info = detectServerSpeedCap({
+      panId: 'quark',
+      url: 'https://dl-pc-zb.drive.quark.cn/file?sp=200',
+      threads: 48,
+      throttleCount: 0
+    });
+    expect(info).not.toBeNull();
+    expect(info!.perStreamKbps).toBe(200);
+    expect(info!.label).toBe('源站单流限速 ~200 KB/s');
   });
 });
