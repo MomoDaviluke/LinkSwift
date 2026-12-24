@@ -98,7 +98,7 @@ const { externalPushToast, formatGigabitDiagnostics, detectServerSpeedCap } = aw
     throttleCount: string;
   };
   detectServerSpeedCap: (
-    task: Pick<DownloadTaskSnapshot, 'panId' | 'url' | 'threads' | 'throttleCount'>
+    task: Pick<DownloadTaskSnapshot, 'panId' | 'url' | 'finalUrl' | 'threads' | 'throttleCount'>
   ) => {
     perStreamKbps: number;
     label: string;
@@ -346,5 +346,18 @@ describe('server speed-cap diagnostics', () => {
     expect(info).not.toBeNull();
     expect(info!.perStreamKbps).toBe(200);
     expect(info!.label).toBe('源站单流限速 ~200 KB/s');
+  });
+
+  it('falls back to finalUrl when url has no sp= query parameter', () => {
+    const info = detectServerSpeedCap({
+      panId: 'quark',
+      url: 'https://dl-pc-zb.drive.quark.cn/redirect-entry',
+      finalUrl: 'https://dl-pc-zb.drive.quark.cn/final-node?sp=100',
+      threads: 48,
+      throttleCount: 0
+    });
+    expect(info).not.toBeNull();
+    expect(info!.perStreamKbps).toBe(100);
+    expect(info!.label).toBe('源站单流限速 ~100 KB/s');
   });
 });

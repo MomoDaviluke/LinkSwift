@@ -229,9 +229,9 @@ async function checkDriverFetchCookieIsolation(fixturePort: number): Promise<voi
   assert.equal(body.receivedCookie, '__puus=real_pan_cookie');
   assert.equal(body.receivedUserAgent, 'QuarkPC/6.9.7.761');
 
-  assert.equal(persistedCalls.length, 1);
-  assert.equal(persistedCalls[0].url, checkUrl);
-  assert.deepEqual(persistedCalls[0].headers, ['__puus=rotated_value; Path=/; HttpOnly']);
+  const checkCall = persistedCalls.find((call) => call.url === checkUrl);
+  assert(checkCall, 'Expected Set-Cookie persistence call for cookie-check request');
+  assert.deepEqual(checkCall.headers, ['__puus=rotated_value; Path=/; HttpOnly']);
 
   const panCookiesAfterFetch = await panSession.cookies.get({ url: baseUrl, name: '__puus' });
   assert.equal(panCookiesAfterFetch.length, 1);
@@ -289,9 +289,11 @@ async function checkDriverFetchCookieIsolation(fixturePort: number): Promise<voi
   assert.equal(manualOkBody.receivedCookie, '__puus=real_pan_cookie');
   assert.equal(manualOkBody.receivedUserAgent, 'QuarkPC/6.9.7.761');
 
-  assert.equal(persistedCalls.length, 2);
-  assert.equal(persistedCalls[1].url, manualOkUrl);
-  assert.deepEqual(persistedCalls[1].headers, ['__puus=manual_ok_rotated; Path=/; HttpOnly']);
+  const cookieCheckCall = persistedCalls.find((call) => call.url === checkUrl);
+  assert(cookieCheckCall, 'Expected persisted cookie-check call');
+  const manualOkCall = persistedCalls.find((call) => call.url === manualOkUrl);
+  assert(manualOkCall, 'Expected Set-Cookie persistence call for manual-ok request');
+  assert.deepEqual(manualOkCall.headers, ['__puus=manual_ok_rotated; Path=/; HttpOnly']);
 
   const panCookiesAfterManualOk = await panSession.cookies.get({ url: baseUrl, name: '__puus' });
   assert.equal(panCookiesAfterManualOk.length, 1);

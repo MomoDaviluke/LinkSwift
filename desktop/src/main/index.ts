@@ -463,7 +463,10 @@ const TRUSTED_HOME_COOKIE_MERGE: Partial<
   uc: { suffixes: ['uc.cn'], homeUrl: 'https://drive.uc.cn/' }
 };
 
-async function clearAllPanCookies(panId: PanId): Promise<void> {
+async function clearPanCookiesMatching(
+  panId: PanId,
+  allowedNames?: readonly string[]
+): Promise<void> {
   const panSession = session.fromPartition(PAN_SESSION_PARTITION);
   const panMeta = getPanMeta(panId);
   let fallbackHost = '';
@@ -472,10 +475,12 @@ async function clearAllPanCookies(panId: PanId): Promise<void> {
   } catch {
     fallbackHost = panMeta.domains[0] ?? '';
   }
+  const allowedSet = allowedNames ? new Set(allowedNames) : null;
   const seen = new Set<string>();
   for (const domain of panMeta.cookieDomains) {
     const cookies = await panSession.cookies.get({ domain });
     for (const cookie of cookies) {
+      if (allowedSet && !allowedSet.has(cookie.name)) continue;
       const host = (cookie.domain || fallbackHost || domain).replace(/^\.+/, '');
       const cookiePath = cookie.path || '/';
       const key = `${host}|${cookiePath}|${cookie.name}`;
@@ -493,16 +498,14 @@ async function clearAllPanCookies(panId: PanId): Promise<void> {
   }
 }
 
+async function clearAllPanCookies(panId: PanId): Promise<void> {
+  await clearPanCookiesMatching(panId);
+}
+
 function createPanCookieHelpers(panId: PanId) {
   const panSession = session.fromPartition(PAN_SESSION_PARTITION);
   const panMeta = getPanMeta(panId);
   const requiredAuthCookieNames = getRequiredAuthCookieNames(panId);
-  let fallbackHost = '';
-  try {
-    fallbackHost = new URL(panMeta.homeUrl).hostname;
-  } catch {
-    fallbackHost = panMeta.domains[0] ?? '';
-  }
 
   return {
     getCookieHeader: async (url: string): Promise<string> => {
@@ -556,26 +559,7 @@ function createPanCookieHelpers(panId: PanId) {
         await clearAllPanCookies(panId);
         return;
       }
-      const seen = new Set<string>();
-      for (const domain of panMeta.cookieDomains) {
-        const cookies = await panSession.cookies.get({ domain });
-        for (const cookie of cookies) {
-          if (!panMeta.authCookieNames.includes(cookie.name)) continue;
-          const host = (cookie.domain || fallbackHost || domain).replace(/^\.+/, '');
-          const cookiePath = cookie.path || '/';
-          const key = `${host}|${cookiePath}|${cookie.name}`;
-          if (seen.has(key)) continue;
-          seen.add(key);
-          await panSession.cookies
-            .remove(`https://${host}${cookiePath}`, cookie.name)
-            .catch(() => undefined);
-          if (!cookie.secure) {
-            await panSession.cookies
-              .remove(`http://${host}${cookiePath}`, cookie.name)
-              .catch(() => undefined);
-          }
-        }
-      }
+      await clearPanCookiesMatching(panId, panMeta.authCookieNames);
     }
   };
 }

@@ -3,7 +3,9 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 
 vi.mock('electron', () => ({
   BrowserWindow: vi.fn(),
-  session: { fromPartition: vi.fn() }
+  WebContentsView: vi.fn(),
+  session: { fromPartition: vi.fn() },
+  shell: { openExternal: vi.fn() }
 }));
 
 import {
@@ -17,6 +19,7 @@ import {
   type AuthSessionLike,
   type AuthWindowLike
 } from '../../src/main/drivers/auth-window';
+import { buildCleanChromeUserAgent } from '../../src/main/pan/view-manager';
 import { getRequiredAuthCookieNames } from '../../src/shared/pans';
 
 function createFakeWindow(options?: {
@@ -944,5 +947,24 @@ describe('AuthWindowManager', () => {
       mode: 'native',
       detail: '已取消登录'
     });
+  });
+});
+
+describe('buildCleanChromeUserAgent', () => {
+  it('strips Electron, linkswift-desktop, and LinkSwift tokens while preserving Chrome UA', () => {
+    const rawUa =
+      'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) linkswift-desktop/2.0.0 LinkSwift Chrome/132.0.6834.210 Electron/34.5.8 Safari/537.36';
+    expect(buildCleanChromeUserAgent(rawUa)).toBe(
+      'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/132.0.6834.210 Safari/537.36'
+    );
+  });
+
+  it('falls back to a clean Chrome UA when no Chrome/ token is present', () => {
+    const fallback =
+      'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/132.0.0.0 Safari/537.36';
+    expect(buildCleanChromeUserAgent('Electron/34.5.8 linkswift-desktop/2.0.0 LinkSwift')).toBe(
+      fallback
+    );
+    expect(buildCleanChromeUserAgent('')).toBe(fallback);
   });
 });

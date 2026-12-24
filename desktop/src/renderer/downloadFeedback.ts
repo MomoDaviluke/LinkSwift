@@ -19,20 +19,27 @@ export interface ServerSpeedCapInfo {
 
 const SERVER_SPEED_CAP_SP_PATTERN = /^[1-9]\d{0,4}$/;
 
-export function detectServerSpeedCap(
-  task: Pick<DownloadTaskSnapshot, 'panId' | 'url' | 'threads' | 'throttleCount'>
-): ServerSpeedCapInfo | null {
-  if (task.panId !== 'quark' || typeof task.url !== 'string') return null;
+function extractServerSpeedCapKbps(rawUrl?: string): number | null {
+  if (typeof rawUrl !== 'string') return null;
   let parsed: URL;
   try {
-    parsed = new URL(task.url);
+    parsed = new URL(rawUrl);
   } catch {
     return null;
   }
   if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return null;
   const rawSp = parsed.searchParams.get('sp')?.trim() ?? '';
   if (!SERVER_SPEED_CAP_SP_PATTERN.test(rawSp)) return null;
-  const perStreamKbps = Number(rawSp);
+  return Number(rawSp);
+}
+
+export function detectServerSpeedCap(
+  task: Pick<DownloadTaskSnapshot, 'panId' | 'url' | 'finalUrl' | 'threads' | 'throttleCount'>
+): ServerSpeedCapInfo | null {
+  if (task.panId !== 'quark') return null;
+  const perStreamKbps =
+    extractServerSpeedCapKbps(task.url) ?? extractServerSpeedCapKbps(task.finalUrl);
+  if (perStreamKbps === null) return null;
   return {
     perStreamKbps,
     label: `源站单流限速 ~${perStreamKbps} KB/s`,

@@ -1,5 +1,9 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { ClipboardWatcher, stripSensitiveQueryParams } from '../../src/main/clipboard-watcher';
+import {
+  ClipboardWatcher,
+  scrubUrlSecrets,
+  stripSensitiveQueryParams
+} from '../../src/main/clipboard-watcher';
 import type { ClipboardLinkEvent } from '../../src/shared/types';
 
 describe('stripSensitiveQueryParams', () => {
@@ -19,6 +23,13 @@ describe('stripSensitiveQueryParams', () => {
     const raw =
       'https://cdn.example.com/file.zip?x-oss-security-token=OST&x-oss-access-key-id=OAKI&x-oss-credential=OCRED&x-oss-expires=123&auth_key=AK&x-cos-signature=CSIG&x-cos-security-token=CTOK&q-signature=QSIG&x-amz-credential=ACRED&x-goog-algorithm=GA&passcode=9999&upload_token=UT&x-session-token=ST&ok=1';
     expect(stripSensitiveQueryParams(raw)).toBe('https://cdn.example.com/file.zip?ok=1');
+  });
+
+  it('scrubs Quark src_auth_key and *_auth_key / *-auth-key params while keeping sp=100 intact for speed-cap diagnostics', () => {
+    const raw =
+      'https://dl-pc-zb.drive.quark.cn/file.bin?sp=100&src_auth_key=SECRET_123&custom_auth_key=SECRET_456&x-auth-key=SECRET_789';
+    expect(stripSensitiveQueryParams(raw)).toBe('https://dl-pc-zb.drive.quark.cn/file.bin?sp=100');
+    expect(scrubUrlSecrets(raw)).toBe('https://dl-pc-zb.drive.quark.cn/file.bin?sp=100');
   });
 
   it('scrubs sensitive parameters inside hash fragments while preserving plain fragments', () => {

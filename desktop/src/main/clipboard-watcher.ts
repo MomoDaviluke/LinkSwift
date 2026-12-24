@@ -52,6 +52,7 @@ const SENSITIVE_QUERY_PARAMS = new Set([
   'x-cos-security-token',
   'q-signature',
   'auth_key',
+  'src_auth_key',
   'passcode'
 ]);
 
@@ -93,6 +94,7 @@ function isSensitiveParamKey(key: string): boolean {
   if (SENSITIVE_QUERY_PARAMS.has(lower)) return true;
   if (SENSITIVE_PARAM_PREFIXES.some((prefix) => lower.startsWith(prefix))) return true;
   if (lower.endsWith('_token') || lower.endsWith('-token')) return true;
+  if (lower.endsWith('_auth_key') || lower.endsWith('-auth-key')) return true;
   return false;
 }
 
