@@ -9,6 +9,7 @@ vi.mock('electron', () => ({
 import {
   AuthWindowManager,
   BAIDU_OAUTH_URL,
+  REQUIRED_AUTH_COOKIE_NAMES,
   extractBaiduAccessTokenFromUrl,
   getTokenCaptureScript,
   parseCapturedTokenRecord,
@@ -16,6 +17,7 @@ import {
   type AuthSessionLike,
   type AuthWindowLike
 } from '../../src/main/drivers/auth-window';
+import { getRequiredAuthCookieNames } from '../../src/shared/pans';
 
 function createFakeWindow(options?: {
   initialUrl?: string;
@@ -252,7 +254,7 @@ describe('AuthWindowManager', () => {
     const fakeWin = createFakeWindow();
     const createWindow = vi.fn().mockReturnValue(fakeWin.win);
     const fakeSession = createFakeSession([
-      { name: '__pus', value: 'existing-cookie', domain: '.quark.cn' }
+      { name: '__puus', value: 'existing-cookie', domain: '.quark.cn' }
     ]);
 
     const manager = new AuthWindowManager({
@@ -265,6 +267,29 @@ describe('AuthWindowManager', () => {
     const immediate = await manager.authenticate('quark');
     expect(immediate).toMatchObject({ authenticated: true, mode: 'native' });
     expect(createWindow).not.toHaveBeenCalled();
+
+    // __pus alone must NOT short-circuit cookie auth
+    const pusOnlySession = createFakeSession([
+      { name: '__pus', value: 'only-pus-cookie', domain: '.quark.cn' }
+    ]);
+    const pusOnlyWin = createFakeWindow();
+    const pusOnlyCreate = vi.fn().mockReturnValue(pusOnlyWin.win);
+    const pusOnlyManager = new AuthWindowManager({
+      gmStore,
+      createWindow: pusOnlyCreate,
+      getSession: () => pusOnlySession.session,
+      cookieConfirmDelayMs: 500
+    });
+    const pending = pusOnlyManager.authenticate('quark');
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(pusOnlyCreate).toHaveBeenCalledTimes(1);
+    pusOnlyWin.winEmitter.emit('closed');
+    expect(await pending).toEqual({
+      authenticated: false,
+      mode: 'native',
+      detail: '已取消登录'
+    });
   });
 
   it('captures Quark auth cookie after confirmation delay and cleans up cookie listener', async () => {
@@ -289,13 +314,18 @@ describe('AuthWindowManager', () => {
     expect(fakeWin.win.loadURL).toHaveBeenCalledWith('https://pan.quark.cn/');
     expect(fakeSession.emitter.listenerCount('changed')).toBe(1);
 
-    // Unrelated cookie should be ignored
-    fakeSession.emitChanged({ name: '__pus', value: 'fake', domain: 'evil.com' });
+    // __pus alone must NOT trigger confirmation or destroy auth window
+    fakeSession.emitChanged({ name: '__pus', value: 'pus-only-token', domain: '.quark.cn' });
     await vi.advanceTimersByTimeAsync(600);
     expect(fakeWin.win.destroy).not.toHaveBeenCalled();
 
-    // Matching Quark cookie triggers 500ms confirmation timer
-    fakeSession.emitChanged({ name: '__pus', value: 'valid-token', domain: '.quark.cn' });
+    // Unrelated domain cookie should be ignored
+    fakeSession.emitChanged({ name: '__puus', value: 'fake', domain: 'evil.com' });
+    await vi.advanceTimersByTimeAsync(600);
+    expect(fakeWin.win.destroy).not.toHaveBeenCalled();
+
+    // Matching Quark __puus cookie triggers 500ms confirmation timer
+    fakeSession.emitChanged({ name: '__puus', value: 'valid-token', domain: '.quark.cn' });
     await vi.advanceTimersByTimeAsync(499);
     expect(fakeWin.win.destroy).not.toHaveBeenCalled();
 
@@ -330,18 +360,18 @@ describe('AuthWindowManager', () => {
     await Promise.resolve();
 
     // Transient set then delete before 500ms must NOT authenticate
-    fakeSession.emitChanged({ name: '__pus', value: 'transient', domain: '.quark.cn' });
+    fakeSession.emitChanged({ name: '__puus', value: 'transient', domain: '.quark.cn' });
     await vi.advanceTimersByTimeAsync(200);
     fakeSession.emitChanged(
-      { name: '__pus', value: '', domain: '.quark.cn' },
+      { name: '__puus', value: '', domain: '.quark.cn' },
       'expired',
       true
     );
     await vi.advanceTimersByTimeAsync(500);
     expect(fakeWin.win.destroy).not.toHaveBeenCalled();
 
-    // Subsequent valid cookie succeeds
-    fakeSession.emitChanged({ name: '__pus', value: 'real-cookie', domain: '.quark.cn' });
+    // Subsequent valid __puus cookie succeeds
+    fakeSession.emitChanged({ name: '__puus', value: 'real-cookie', domain: '.quark.cn' });
     await vi.advanceTimersByTimeAsync(500);
     expect(await authPromise).toMatchObject({ authenticated: true, mode: 'native' });
 
@@ -797,5 +827,122 @@ describe('AuthWindowManager', () => {
       nowMs
     );
     expect(gyRecord).toMatchObject({ accessToken: 'gy_best' });
+  });
+
+  it('defines REQUIRED_AUTH_COOKIE_NAMES and getRequiredAuthCookieNames for quark, uc, and mcloud', () => {
+    expect(REQUIRED_AUTH_COOKIE_NAMES).toMatchObject({
+      quark: ['__puus'],
+      uc: ['__puus'],
+      mcloud: ['authorization']
+    });
+    expect(getRequiredAuthCookieNames('quark')).toEqual(['__puus']);
+    expect(getRequiredAuthCookieNames('uc')).toEqual(['__puus']);
+    expect(getRequiredAuthCookieNames('mcloud')).toEqual(['authorization']);
+    expect(getRequiredAuthCookieNames('tcloud')).toEqual(['COOKIE_LOGIN_USER', 'SSON']);
+  });
+
+  it('keeps auth window open when __pus arrives first and closes only after __puus arrives and passes verifyCookieAuth', async () => {
+    vi.useFakeTimers();
+    const gmStore = createMemoryGmStore();
+    const fakeWin = createFakeWindow();
+    const createWindow = vi.fn().mockReturnValue(fakeWin.win);
+    const fakeSession = createFakeSession([]);
+    const verifyCookieAuth = vi
+      .fn<(panId: string) => Promise<boolean>>()
+      .mockResolvedValueOnce(false)
+      .mockResolvedValueOnce(true);
+
+    const manager = new AuthWindowManager({
+      gmStore,
+      createWindow,
+      getSession: () => fakeSession.session,
+      cookieConfirmDelayMs: 500,
+      verifyCookieAuth
+    });
+
+    const authPromise = manager.authenticate('quark');
+    await Promise.resolve();
+    await Promise.resolve();
+
+    expect(createWindow).toHaveBeenCalledTimes(1);
+
+    // 1) __pus arrives first -> window must stay open, verifyCookieAuth not called
+    fakeSession.emitChanged({ name: '__pus', value: 'pus-first', domain: '.quark.cn' });
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(fakeWin.win.destroy).not.toHaveBeenCalled();
+    expect(verifyCookieAuth).not.toHaveBeenCalled();
+
+    // 2) __puus arrives, but verifyCookieAuth returns false -> window must stay open
+    fakeSession.emitChanged({ name: '__puus', value: 'stale-puus', domain: '.quark.cn' });
+    await vi.advanceTimersByTimeAsync(500);
+    expect(verifyCookieAuth).toHaveBeenCalledTimes(1);
+    expect(verifyCookieAuth).toHaveBeenCalledWith('quark');
+    expect(fakeWin.win.destroy).not.toHaveBeenCalled();
+
+    // 3) Updated __puus arrives and passes verifyCookieAuth -> settles and destroys window
+    fakeSession.emitChanged({ name: '__puus', value: 'fresh-puus', domain: '.quark.cn' });
+    await vi.advanceTimersByTimeAsync(500);
+    const result = await authPromise;
+    expect(result).toEqual({
+      authenticated: true,
+      mode: 'native',
+      detail: '夸克网盘登录成功'
+    });
+    expect(verifyCookieAuth).toHaveBeenCalledTimes(2);
+    expect(verifyCookieAuth).toHaveBeenLastCalledWith('quark');
+    expect(fakeWin.win.destroy).toHaveBeenCalledTimes(1);
+  });
+
+  it('clears all pan cookies via clearPanCookies and origin storage on force re-auth for cookie pans', async () => {
+    const gmStore = createMemoryGmStore();
+    const fakeWin = createFakeWindow();
+    const callOrder: string[] = [];
+    const clearPanCookies = vi.fn(async (panId: string) => {
+      callOrder.push(`clearPanCookies:${panId}`);
+    });
+    const clearStorageData = vi.fn(async () => {
+      callOrder.push('clearStorageData');
+    });
+    const createWindow = vi.fn(() => {
+      callOrder.push('createWindow');
+      return fakeWin.win;
+    });
+    const fakeSession = createFakeSession([
+      { name: '__puus', value: 'existing-puus', domain: '.quark.cn' }
+    ]);
+    fakeSession.session.clearStorageData = clearStorageData;
+
+    const manager = new AuthWindowManager({
+      gmStore,
+      createWindow,
+      getSession: () => fakeSession.session,
+      clearPanCookies,
+      cookieConfirmDelayMs: 500
+    });
+
+    const authPromise = manager.authenticate('quark', { force: true });
+    await Promise.resolve();
+    await Promise.resolve();
+    await Promise.resolve();
+    await Promise.resolve();
+
+    expect(clearPanCookies).toHaveBeenCalledTimes(1);
+    expect(clearPanCookies).toHaveBeenCalledWith('quark');
+    expect(clearStorageData).toHaveBeenCalledWith({
+      origin: 'https://pan.quark.cn',
+      storages: ['localstorage']
+    });
+    expect(callOrder[0]).toBe('clearPanCookies:quark');
+    expect(callOrder[callOrder.length - 1]).toBe('createWindow');
+    expect(createWindow).toHaveBeenCalledTimes(1);
+    expect(fakeWin.win.loadURL).toHaveBeenCalledWith('https://pan.quark.cn/');
+    expect(fakeWin.win.destroy).not.toHaveBeenCalled();
+
+    fakeWin.winEmitter.emit('closed');
+    expect(await authPromise).toEqual({
+      authenticated: false,
+      mode: 'native',
+      detail: '已取消登录'
+    });
   });
 });

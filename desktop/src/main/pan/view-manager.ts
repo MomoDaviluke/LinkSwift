@@ -66,7 +66,7 @@ export interface PanViewManagerOptions {
   idleTimeoutMinutes?: number;
 }
 
-function buildCleanChromeUserAgent(baseUa: string): string {
+export function buildCleanChromeUserAgent(baseUa: string): string {
   const cleaned = baseUa
     .replace(/\s*Electron\/[^\s]+/gi, '')
     .replace(/\s*linkswift-desktop\/[^\s]+/gi, '')

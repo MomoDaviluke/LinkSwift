@@ -1,10 +1,16 @@
 import { BrowserWindow, session } from 'electron';
-import { getPanMeta } from '../../shared/pans';
+import {
+  REQUIRED_AUTH_COOKIE_NAMES,
+  getPanMeta,
+  getRequiredAuthCookieNames
+} from '../../shared/pans';
 import type { DriverAuthStatus, PanId, PanMeta } from '../../shared/types';
-import { PAN_SESSION_PARTITION } from '../pan/view-manager';
+import { PAN_SESSION_PARTITION, buildCleanChromeUserAgent } from '../pan/view-manager';
 import type { DriverAuthStore } from '../store/driver-auth-store';
 import type { GMStore } from '../store/gm-store';
 import { CONTROL_CHARS_RE, hostMatchesSuffixes } from './url-guard';
+
+export { REQUIRED_AUTH_COOKIE_NAMES };
 
 export const BAIDU_OAUTH_URL =
   'https://openapi.baidu.com/oauth/2.0/authorize?response_type=token&scope=basic,netdisk&client_id=omiOnr2tYnN9vSyDErcVFWpPU2mZA7YO&redirect_uri=oob&confirm_login=0';
@@ -16,12 +22,8 @@ export const TOKEN_AUTH_PANS: ReadonlySet<PanId> = new Set<PanId>([
   'guangya'
 ]);
 
-export const REQUIRED_AUTH_COOKIE_NAMES: Partial<Record<PanId, readonly string[]>> = {
-  mcloud: ['authorization']
-};
-
 function getAuthCookieNamesForPan(panMeta: PanMeta): readonly string[] {
-  return REQUIRED_AUTH_COOKIE_NAMES[panMeta.id] ?? panMeta.authCookieNames;
+  return getRequiredAuthCookieNames(panMeta.id);
 }
 
 const BAIDU_TOKEN_KEY = 'baidu_access_token';
@@ -103,6 +105,8 @@ export interface AuthWindowManagerOptions {
   getSession?: () => AuthSessionLike;
   cookieConfirmDelayMs?: number;
   tokenPollIntervalMs?: number;
+  verifyCookieAuth?: (panId: PanId) => Promise<boolean>;
+  clearPanCookies?: (panId: PanId) => Promise<void>;
 }
 
 export function extractBaiduAccessTokenFromUrl(rawUrl: string): string | null {
@@ -176,7 +180,7 @@ async function hasExistingPanAuthCookies(
 }
 
 function defaultCreateWindow(options: AuthWindowCreateOptions): AuthWindowLike {
-  return new BrowserWindow({
+  const win = new BrowserWindow({
     title: options.title,
     width: options.width,
     height: options.height,
@@ -187,7 +191,43 @@ function defaultCreateWindow(options: AuthWindowCreateOptions): AuthWindowLike {
       nodeIntegration: false,
       partition: options.partition
     }
-  }) as unknown as AuthWindowLike;
+  });
+  win.webContents.setUserAgent(buildCleanChromeUserAgent(win.webContents.getUserAgent()));
+  return win as unknown as AuthWindowLike;
+}
+
+async function clearPanOriginsLocalStorage(
+  authSession: AuthSessionLike | undefined,
+  panMeta: PanMeta,
+  isSettled: () => boolean
+): Promise<void> {
+  if (!authSession?.clearStorageData) return;
+  const origins = new Set<string>();
+  try {
+    origins.add(new URL(panMeta.homeUrl).origin);
+  } catch {
+    // Ignore invalid homeUrl if encountered in test fixtures.
+  }
+  for (const domain of panMeta.domains) {
+    const normalized = domain.trim().toLowerCase().replace(/^\.+/, '');
+    if (!normalized) continue;
+    origins.add(`https://${normalized}`);
+    if (!normalized.startsWith('www.')) {
+      origins.add(`https://www.${normalized}`);
+    }
+  }
+  for (const origin of origins) {
+    if (isSettled()) return;
+    try {
+      await authSession.clearStorageData({
+        origin,
+        storages: ['localstorage']
+      });
+    } catch {
+      // Ignore unsupported environments or transient storage clearing failures.
+    }
+    if (isSettled()) return;
+  }
 }
 
 function defaultGetSession(): AuthSessionLike {
@@ -488,6 +528,8 @@ export class AuthWindowManager {
   private readonly getSession: () => AuthSessionLike;
   private readonly cookieConfirmDelayMs: number;
   private readonly tokenPollIntervalMs: number;
+  private readonly verifyCookieAuth?: (panId: PanId) => Promise<boolean>;
+  private readonly clearPanCookies?: (panId: PanId) => Promise<void>;
   private readonly active = new Map<PanId, ActiveAuthHandle>();
 
   constructor(options: AuthWindowManagerOptions) {
@@ -496,6 +538,8 @@ export class AuthWindowManager {
     this.onGmChanged = options.onGmChanged;
     this.createWindow = options.createWindow ?? defaultCreateWindow;
     this.getSession = options.getSession ?? defaultGetSession;
+    this.verifyCookieAuth = options.verifyCookieAuth;
+    this.clearPanCookies = options.clearPanCookies;
     this.cookieConfirmDelayMs =
       typeof options.cookieConfirmDelayMs === 'number' &&
       Number.isFinite(options.cookieConfirmDelayMs) &&
@@ -619,37 +663,23 @@ export class AuthWindowManager {
             } catch {
               authSession = undefined;
             }
-            if (authSession?.clearStorageData) {
-              const origins = new Set<string>();
-              try {
-                origins.add(new URL(panMeta.homeUrl).origin);
-              } catch {
-                // Ignore invalid homeUrl if encountered in test fixtures.
-              }
-              for (const domain of panMeta.domains) {
-                const normalized = domain.trim().toLowerCase().replace(/^\.+/, '');
-                if (!normalized) continue;
-                origins.add(`https://${normalized}`);
-                if (!normalized.startsWith('www.')) {
-                  origins.add(`https://www.${normalized}`);
-                }
-              }
-              for (const origin of origins) {
-                try {
-                  await authSession.clearStorageData({
-                    origin,
-                    storages: ['localstorage']
-                  });
-                } catch {
-                  // Ignore unsupported environments or transient storage clearing failures.
-                }
-                if (settled) return;
-              }
-            }
+            await clearPanOriginsLocalStorage(authSession, panMeta, () => settled);
+            if (settled) return;
           }
         } else if (panId !== 'baidu') {
           targetSession = this.getSession();
-          if (!options?.force) {
+          if (options?.force) {
+            if (this.clearPanCookies) {
+              try {
+                await this.clearPanCookies(panId);
+              } catch {
+                // Best-effort full cookie cleanup before force re-auth.
+              }
+              if (settled) return;
+            }
+            await clearPanOriginsLocalStorage(targetSession, panMeta, () => settled);
+            if (settled) return;
+          } else {
             try {
               const alreadyAuthed = await hasExistingPanAuthCookies(targetSession, panMeta);
               if (settled) return;
@@ -831,14 +861,16 @@ export class AuthWindowManager {
               if (settled) return;
               try {
                 const stillAuthed = await hasExistingPanAuthCookies(cookieSession, panMeta);
-                if (settled) return;
-                if (stillAuthed) {
-                  settle({
-                    authenticated: true,
-                    mode: 'native',
-                    detail: `${panMeta.name}登录成功`
-                  });
+                if (settled || !stillAuthed) return;
+                if (this.verifyCookieAuth) {
+                  const verified = await this.verifyCookieAuth(panId);
+                  if (settled || !verified) return;
                 }
+                settle({
+                  authenticated: true,
+                  mode: 'native',
+                  detail: `${panMeta.name}登录成功`
+                });
               } catch {
                 // Keep window open if cookie re-verification fails transiently.
               }

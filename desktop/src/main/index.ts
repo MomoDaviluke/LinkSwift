@@ -19,7 +19,7 @@ import {
   type NativeImage
 } from 'electron';
 import { formatSpeed } from '../shared/format';
-import { PANS, getPanMeta, isHttpUrl } from '../shared/pans';
+import { PANS, getPanMeta, getRequiredAuthCookieNames, isHttpUrl } from '../shared/pans';
 import type {
   ClipboardLinkEvent,
   DownloadStatus,
@@ -32,7 +32,7 @@ import { ClipboardWatcher, stripSensitiveQueryParams } from './clipboard-watcher
 import type { IDownloadEngine } from './download/engine-interface';
 import { UtilityDownloadEngineProxy } from './download/utility-engine-proxy';
 import { AliyunDriver, type AliyunCredentials } from './drivers/aliyun-driver';
-import { AuthWindowManager, REQUIRED_AUTH_COOKIE_NAMES } from './drivers/auth-window';
+import { AuthWindowManager } from './drivers/auth-window';
 import { BaiduDriver } from './drivers/baidu-driver';
 import { createDriverFetch } from './drivers/driver-fetch';
 import { createDriverLinkRefreshProviders } from './drivers/driver-link-refresh';
@@ -43,6 +43,7 @@ import { Pan123Driver, type Pan123Credentials } from './drivers/pan123-driver';
 import { QuarkDriver } from './drivers/quark-driver';
 import { DriverRegistry } from './drivers/registry';
 import { TcloudDriver } from './drivers/tcloud-driver';
+import { DriverError } from './drivers/types';
 import { UcDriver } from './drivers/uc-driver';
 import { hostMatchesSuffixes } from './drivers/url-guard';
 import { WebDavDriver } from './drivers/webdav-driver';
@@ -454,10 +455,48 @@ function shouldPersistCookiesForUrl(rawUrl: string): boolean {
   }
 }
 
+const TRUSTED_HOME_COOKIE_MERGE: Partial<
+  Record<PanId, { suffixes: readonly string[]; homeUrl: string }>
+> = {
+  tcloud: { suffixes: ['189.cn'], homeUrl: 'https://cloud.189.cn/' },
+  quark: { suffixes: ['quark.cn'], homeUrl: 'https://pan.quark.cn/' },
+  uc: { suffixes: ['uc.cn'], homeUrl: 'https://drive.uc.cn/' }
+};
+
+async function clearAllPanCookies(panId: PanId): Promise<void> {
+  const panSession = session.fromPartition(PAN_SESSION_PARTITION);
+  const panMeta = getPanMeta(panId);
+  let fallbackHost = '';
+  try {
+    fallbackHost = new URL(panMeta.homeUrl).hostname;
+  } catch {
+    fallbackHost = panMeta.domains[0] ?? '';
+  }
+  const seen = new Set<string>();
+  for (const domain of panMeta.cookieDomains) {
+    const cookies = await panSession.cookies.get({ domain });
+    for (const cookie of cookies) {
+      const host = (cookie.domain || fallbackHost || domain).replace(/^\.+/, '');
+      const cookiePath = cookie.path || '/';
+      const key = `${host}|${cookiePath}|${cookie.name}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      await panSession.cookies
+        .remove(`https://${host}${cookiePath}`, cookie.name)
+        .catch(() => undefined);
+      if (!cookie.secure) {
+        await panSession.cookies
+          .remove(`http://${host}${cookiePath}`, cookie.name)
+          .catch(() => undefined);
+      }
+    }
+  }
+}
+
 function createPanCookieHelpers(panId: PanId) {
   const panSession = session.fromPartition(PAN_SESSION_PARTITION);
   const panMeta = getPanMeta(panId);
-  const requiredAuthCookieNames = REQUIRED_AUTH_COOKIE_NAMES[panId] ?? panMeta.authCookieNames;
+  const requiredAuthCookieNames = getRequiredAuthCookieNames(panId);
   let fallbackHost = '';
   try {
     fallbackHost = new URL(panMeta.homeUrl).hostname;
@@ -477,18 +516,21 @@ function createPanCookieHelpers(panId: PanId) {
         }
       };
       appendCookies(await panSession.cookies.get({ url }));
-      if (panId === 'tcloud') {
-        let isTrustedTcloudTarget = false;
+      const mergeConfig = TRUSTED_HOME_COOKIE_MERGE[panId];
+      if (mergeConfig) {
+        let isTrustedTarget = false;
         try {
           const parsed = new URL(url);
-          const host = parsed.hostname.toLowerCase();
-          isTrustedTcloudTarget =
-            parsed.protocol === 'https:' && (host === '189.cn' || host.endsWith('.189.cn'));
+          isTrustedTarget =
+            parsed.protocol === 'https:' &&
+            !parsed.username &&
+            !parsed.password &&
+            hostMatchesSuffixes(parsed.hostname, mergeConfig.suffixes);
         } catch {
-          isTrustedTcloudTarget = false;
+          isTrustedTarget = false;
         }
-        if (isTrustedTcloudTarget) {
-          appendCookies(await panSession.cookies.get({ url: 'https://cloud.189.cn/' }));
+        if (isTrustedTarget) {
+          appendCookies(await panSession.cookies.get({ url: mergeConfig.homeUrl }));
         }
       }
       return pairs.join('; ');
@@ -510,6 +552,10 @@ function createPanCookieHelpers(panId: PanId) {
       return false;
     },
     clearAuthCookies: async (): Promise<void> => {
+      if (panId === 'quark' || panId === 'uc') {
+        await clearAllPanCookies(panId);
+        return;
+      }
       const seen = new Set<string>();
       for (const domain of panMeta.cookieDomains) {
         const cookies = await panSession.cookies.get({ domain });
@@ -738,7 +784,26 @@ function ensureCoreServices(): void {
   authWindowManager = new AuthWindowManager({
     gmStore,
     driverAuthStore: authStore,
-    onGmChanged: broadcastScopedGmChange
+    onGmChanged: broadcastScopedGmChange,
+    clearPanCookies: clearAllPanCookies,
+    verifyCookieAuth: async (panId) => {
+      if (panId !== 'quark' && panId !== 'uc') {
+        return true;
+      }
+      const driver = driverRegistry?.get(panId);
+      if (!driver) {
+        return true;
+      }
+      try {
+        await driver.listDir({ page: 1, pageSize: 1 });
+        return true;
+      } catch (err) {
+        if (err instanceof DriverError && err.code === 'AUTH_REQUIRED') {
+          return false;
+        }
+        return true;
+      }
+    }
   });
   refreshCoordinator = new LinkRefreshCoordinator({
     engine: downloadManager,

@@ -1,8 +1,10 @@
-import { PANS } from '../../shared/pans';
+import { PANS, getRequiredAuthCookieNames } from '../../shared/pans';
 import type { PanId } from '../../shared/types';
 
 type Marker = { domain?: string; name: string; value: string };
-const names = new Set(PANS.flatMap(pan => pan.authCookieNames.map(name => name.toLowerCase())));
+const names = new Set(
+  PANS.flatMap(pan => getRequiredAuthCookieNames(pan.id).map(name => name.toLowerCase()))
+);
 
 export class LoginMonitor {
   private timer?: ReturnType<typeof setTimeout>;
@@ -27,10 +29,11 @@ export class LoginMonitor {
       if (!rows || revision !== this.revision) return;
       const markers = rows.filter(row => row.value && names.has(row.name.toLowerCase()));
       for (const pan of PANS) {
+        const requiredNames = getRequiredAuthCookieNames(pan.id);
         this.update(pan.id, markers.some(row => {
           const domain = row.domain?.replace(/^\./, '').toLowerCase();
           return domain && pan.cookieDomains.some(d => domain === d || domain.endsWith('.' + d))
-            && pan.authCookieNames.some(n => n.toLowerCase() === row.name.toLowerCase());
+            && requiredNames.some(n => n.toLowerCase() === row.name.toLowerCase());
         }));
       }
     }, 100);

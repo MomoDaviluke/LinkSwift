@@ -243,6 +243,16 @@ export function getPanMeta(id: PanId): PanMeta {
   return meta;
 }
 
+export const REQUIRED_AUTH_COOKIE_NAMES: Partial<Record<PanId, readonly string[]>> = {
+  quark: ['__puus'],
+  uc: ['__puus'],
+  mcloud: ['authorization']
+};
+
+export function getRequiredAuthCookieNames(panId: PanId): readonly string[] {
+  return REQUIRED_AUTH_COOKIE_NAMES[panId] ?? getPanMeta(panId).authCookieNames;
+}
+
 function hostMatchesDomain(host: string, domain: string): boolean {
   const normalizedHost = host.toLowerCase();
   const normalizedDomain = domain.toLowerCase();
