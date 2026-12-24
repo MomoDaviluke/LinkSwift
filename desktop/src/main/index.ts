@@ -19,7 +19,7 @@ import {
   type NativeImage
 } from 'electron';
 import { formatSpeed } from '../shared/format';
-import { getPanMeta, isHttpUrl } from '../shared/pans';
+import { PANS, getPanMeta, isHttpUrl } from '../shared/pans';
 import type {
   ClipboardLinkEvent,
   DownloadStatus,
@@ -34,6 +34,7 @@ import { UtilityDownloadEngineProxy } from './download/utility-engine-proxy';
 import { AliyunDriver, type AliyunCredentials } from './drivers/aliyun-driver';
 import { AuthWindowManager, REQUIRED_AUTH_COOKIE_NAMES } from './drivers/auth-window';
 import { BaiduDriver } from './drivers/baidu-driver';
+import { createDriverFetch } from './drivers/driver-fetch';
 import { createDriverLinkRefreshProviders } from './drivers/driver-link-refresh';
 import { GuangyaDriver, type GuangyaCredentials } from './drivers/guangya-driver';
 import { LanzouDriver } from './drivers/lanzou-driver';
@@ -41,8 +42,9 @@ import { McloudDriver } from './drivers/mcloud-driver';
 import { Pan123Driver, type Pan123Credentials } from './drivers/pan123-driver';
 import { QuarkDriver } from './drivers/quark-driver';
 import { DriverRegistry } from './drivers/registry';
-import { TcloudDriver, type TcloudFetch } from './drivers/tcloud-driver';
+import { TcloudDriver } from './drivers/tcloud-driver';
 import { UcDriver } from './drivers/uc-driver';
+import { hostMatchesSuffixes } from './drivers/url-guard';
 import { WebDavDriver } from './drivers/webdav-driver';
 import { XunleiDriver, type XunleiCredentials } from './drivers/xunlei-driver';
 import { ExternalPusher } from './external';
@@ -434,166 +436,22 @@ function readXunleiCredentials(store: DriverAuthStore): XunleiCredentials | null
   };
 }
 
-const MAX_MANUAL_FETCH_BODY_BYTES = 4 * 1024 * 1024;
+const ALL_PAN_COOKIE_DOMAINS = Array.from(
+  new Set(PANS.flatMap((pan) => pan.cookieDomains))
+);
 
-function readIncomingHeader(
-  headers: Record<string, string | string[]> | undefined,
-  name: string
-): string | null {
-  if (!headers) return null;
-  const target = name.toLowerCase();
-  for (const [key, value] of Object.entries(headers)) {
-    if (key.toLowerCase() !== target) continue;
-    if (Array.isArray(value)) return value[0] ?? null;
-    return typeof value === 'string' ? value : null;
+function shouldPersistCookiesForUrl(rawUrl: string): boolean {
+  try {
+    const parsed = new URL(rawUrl);
+    return (
+      parsed.protocol === 'https:' &&
+      !parsed.username &&
+      !parsed.password &&
+      hostMatchesSuffixes(parsed.hostname, ALL_PAN_COOKIE_DOMAINS)
+    );
+  } catch {
+    return false;
   }
-  return null;
-}
-
-function manualRedirectFetch(
-  url: string,
-  init?: Parameters<TcloudFetch>[1]
-): ReturnType<TcloudFetch> {
-  return new Promise((resolve, reject) => {
-    const signal = init?.signal;
-    if (signal?.aborted) {
-      const abortErr = new Error('The operation was aborted');
-      abortErr.name = 'AbortError';
-      reject(abortErr);
-      return;
-    }
-
-    const req = net.request({
-      method: init?.method ?? 'GET',
-      url,
-      redirect: 'manual'
-    });
-
-    let settled = false;
-    const onAbort = () => {
-      if (settled) return;
-      settled = true;
-      req.abort();
-      const abortErr = new Error('The operation was aborted');
-      abortErr.name = 'AbortError';
-      reject(abortErr);
-    };
-    const cleanup = () => {
-      signal?.removeEventListener('abort', onAbort);
-    };
-    signal?.addEventListener('abort', onAbort, { once: true });
-
-    if (init?.headers) {
-      for (const [k, v] of Object.entries(init.headers)) {
-        req.setHeader(k, v);
-      }
-    }
-
-    req.on('redirect', (statusCode, _method, redirectUrl, responseHeaders) => {
-      if (settled) return;
-      settled = true;
-      cleanup();
-      resolve({
-        ok: false,
-        status: statusCode,
-        url,
-        headers: {
-          get: (name: string) =>
-            name.toLowerCase() === 'location'
-              ? redirectUrl
-              : readIncomingHeader(responseHeaders, name)
-        },
-        json: async () => ({})
-      });
-      try {
-        req.abort();
-      } catch {
-        // Ignore abort errors after manual redirect capture.
-      }
-    });
-
-    req.on('response', (res) => {
-      const chunks: Buffer[] = [];
-      let totalBytes = 0;
-      const statusCode = res.statusCode ?? 0;
-
-      res.on('data', (chunk: Buffer) => {
-        if (settled) return;
-        const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
-        totalBytes += buf.length;
-        if (totalBytes > MAX_MANUAL_FETCH_BODY_BYTES) {
-          settled = true;
-          cleanup();
-          try {
-            req.abort();
-          } catch {
-            // Ignore abort errors on oversized body rejection.
-          }
-          reject(new Error('Response body exceeded 4 MiB limit'));
-          return;
-        }
-        chunks.push(buf);
-      });
-
-      res.on('end', () => {
-        if (settled) return;
-        settled = true;
-        cleanup();
-        const bodyText = Buffer.concat(chunks).toString('utf8');
-        resolve({
-          ok: statusCode >= 200 && statusCode < 300,
-          status: statusCode,
-          url,
-          headers: {
-            get: (name: string) => readIncomingHeader(res.headers, name)
-          },
-          json: async () => JSON.parse(bodyText)
-        });
-      });
-
-      res.on('error', (err) => {
-        if (settled) return;
-        settled = true;
-        cleanup();
-        reject(err);
-      });
-    });
-
-    req.on('error', (err) => {
-      if (settled) return;
-      settled = true;
-      cleanup();
-      reject(err);
-    });
-
-    if (init?.body !== undefined) {
-      req.write(init.body);
-    }
-    req.end();
-  });
-}
-
-function createDriverFetch(): TcloudFetch {
-  return async (url, init) => {
-    if (init?.redirect === 'manual') {
-      return manualRedirectFetch(url, init);
-    }
-    const res = await net.fetch(url, {
-      method: init?.method,
-      headers: init?.headers,
-      body: init?.body,
-      signal: init?.signal
-    });
-    return {
-      ok: res.ok,
-      status: res.status,
-      url: res.url,
-      headers: {
-        get: (name: string) => res.headers.get(name)
-      },
-      json: () => res.json()
-    };
-  };
 }
 
 function createPanCookieHelpers(panId: PanId) {
@@ -776,7 +634,13 @@ function ensureCoreServices(): void {
     }
   });
 
-  const driverFetch = createDriverFetch();
+  const panCookieBridge = createPanSessionCookieBridge(
+    session.fromPartition(PAN_SESSION_PARTITION)
+  );
+  const driverFetch = createDriverFetch({
+    persistSetCookies: (url, headers) => panCookieBridge.applySetCookie(url, headers),
+    shouldPersistCookiesForUrl
+  });
   const authStore = driverAuthStore;
   driverRegistry = new DriverRegistry();
   driverRegistry.register(
@@ -893,8 +757,7 @@ function ensureCoreServices(): void {
     }
   });
 
-  const cookieBridge = createPanSessionCookieBridge();
-  gmXhrService = new GmXhrService(cookieBridge);
+  gmXhrService = new GmXhrService(panCookieBridge);
 
   createTray();
   clipboardWatcher.start();
