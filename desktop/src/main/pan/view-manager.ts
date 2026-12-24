@@ -12,25 +12,41 @@ import {
   type WebContents
 } from 'electron';
 import { PANS, getPanByUrl, getPanMeta, isHttpUrl } from '../../shared/pans';
+import { applyPanHeaderDefaults, getPanDownloadUserAgent } from '../../shared/pan-acceleration';
 import type {
   PanBounds,
+  PanHibernateResult,
   PanId,
   PanNavAction,
+  PanRuntimeStats,
   PanViewState,
   ToastMessage
 } from '../../shared/types';
 import type { IDownloadEngine } from '../download/engine-interface';
 import type { CookieBridge, GmXhrService } from './gm-xhr';
 import { buildInjectionBundle, matchesScriptPattern } from './script-injector';
+import { buildExtractCodeAutofillScript, sanitizeExtractCode } from './share-autofill';
 
 export const PAN_SESSION_PARTITION = 'persist:linkswift-pan';
-const MAX_CACHED_VIEWS = 4;
+const MAX_CACHED_VIEWS = 3;
+const IDLE_SWEEP_INTERVAL_MS = 30_000;
+const AUTOFILL_RETRY_DELAY_MS = 900;
+const MIN_IDLE_TIMEOUT_MINUTES = 0;
+const MAX_IDLE_TIMEOUT_MINUTES = 60;
 
 interface ManagedPanView {
   panId: PanId;
   view: WebContentsView;
   webContentsId: number;
   attached: boolean;
+  lastActiveAt: number;
+}
+
+interface PendingAutofillRecord {
+  code: string;
+  token: number;
+  retryTimer: ReturnType<typeof setTimeout> | null;
+  retried: boolean;
 }
 
 interface PendingNonceRecord {
@@ -47,6 +63,7 @@ export interface PanViewManagerOptions {
   onPanStateChanged: (state: PanViewState) => void;
   onOpenCommandPalette: () => void;
   onToast: (toast: ToastMessage) => void;
+  idleTimeoutMinutes?: number;
 }
 
 function buildCleanChromeUserAgent(baseUa: string): string {
@@ -186,6 +203,85 @@ function clampBounds(bounds: PanBounds): PanBounds {
   };
 }
 
+function isValidUrlForPan(panId: PanId, url: string): boolean {
+  if (!isHttpUrl(url)) return false;
+  if (getPanByUrl(url)?.id === panId) return true;
+  return getPanMeta(panId).shareUrlPatterns.some((re) => re.test(url));
+}
+
+function isShareUrlForPan(panId: PanId, url: string): boolean {
+  if (!isValidUrlForPan(panId, url)) return false;
+  return getPanMeta(panId).shareUrlPatterns.some((re) => re.test(url));
+}
+
+function clampIdleTimeoutMinutes(minutes: number): number {
+  if (typeof minutes !== 'number' || !Number.isFinite(minutes)) return 0;
+  return Math.min(MAX_IDLE_TIMEOUT_MINUTES, Math.max(MIN_IDLE_TIMEOUT_MINUTES, minutes));
+}
+
+function inferDownloadPanId(downloadUrl: string, panId?: PanId): PanId | undefined {
+  if (panId) return panId;
+  try {
+    const host = new URL(downloadUrl).hostname.toLowerCase();
+    if (
+      host === 'baidupcs.com' ||
+      host.endsWith('.baidupcs.com') ||
+      host === 'pcs.baidu.com' ||
+      host.endsWith('.pcs.baidu.com')
+    ) {
+      return 'baidu';
+    }
+    if (host === 'quark.cn' || host.endsWith('.quark.cn')) {
+      return 'quark';
+    }
+    if (host === 'uc.cn' || host.endsWith('.uc.cn')) {
+      return 'uc';
+    }
+    if (
+      host === 'alipan.com' ||
+      host.endsWith('.alipan.com') ||
+      host === 'aliyundrive.com' ||
+      host.endsWith('.aliyundrive.com')
+    ) {
+      return 'aliyun';
+    }
+    if (
+      /(?:^|\.)(?:lanzou[a-z]?\.com|lanzou\.cn|lanzn\.com|lanzv\.com|woozooo\.com|baidupan\.com|lanrar\.com)$/.test(
+        host
+      )
+    ) {
+      return 'lanzou';
+    }
+  } catch {
+    return undefined;
+  }
+  return getPanByUrl(downloadUrl)?.id;
+}
+
+export function buildBrowserDownloadHeaders(options: {
+  panId?: PanId;
+  downloadUrl: string;
+  pageUrl: string;
+  cleanUserAgent: string;
+  cookieHeader?: string;
+}): Record<string, string> {
+  const effectivePan = inferDownloadPanId(options.downloadUrl, options.panId);
+  const baseHeaders: Record<string, string> = {
+    'User-Agent': getPanDownloadUserAgent(effectivePan) || options.cleanUserAgent
+  };
+
+  if (isHttpUrl(options.pageUrl)) {
+    baseHeaders.Referer = options.pageUrl;
+  }
+
+  const headers = applyPanHeaderDefaults(baseHeaders, effectivePan);
+  if (options.cookieHeader && options.cookieHeader.trim()) {
+    headers.Cookie = options.cookieHeader.trim();
+  }
+
+  return headers;
+}
+
 export function createPanSessionCookieBridge(panSession?: Session): CookieBridge {
   const targetSession = panSession ?? session.fromPartition(PAN_SESSION_PARTITION);
 
@@ -225,7 +321,10 @@ export class PanViewManager {
   private readonly webContentsToPan = new Map<number, PanId>();
   private readonly subWindows = new Map<number, BrowserWindow>();
   private readonly subWindowParentPan = new Map<number, PanId>();
+  private readonly subWindowOwners = new Map<BrowserWindow, PanId>();
   private readonly states = new Map<PanId, PanViewState>();
+  private readonly lastUrls = new Map<PanId, string>();
+  private readonly pendingAutofills = new Map<PanId, PendingAutofillRecord>();
   private readonly pendingNonces = new Map<number, PendingNonceRecord>();
   private readonly injectedWebContents = new Set<number>();
   private readonly injectionEpochs = new Map<number, number>();
@@ -238,6 +337,9 @@ export class PanViewManager {
   private visible = false;
   private bounds: PanBounds = { x: 0, y: 0, width: 0, height: 0 };
   private disposed = false;
+  private idleTimeoutMinutes = 0;
+  private idleSweepTimer: ReturnType<typeof setInterval> | null = null;
+  private autofillSeq = 0;
   private readonly login: LoginMonitor;
 
   constructor(options: PanViewManagerOptions) {
@@ -264,6 +366,7 @@ export class PanViewManager {
         isLoading: false,
         loggedIn: false,
         scriptReady: false,
+        mounted: false,
         menuCommands: []
       });
     }
@@ -278,10 +381,25 @@ export class PanViewManager {
     });
     this.panSession.cookies.on('changed', this.login.changed);
     this.login.schedule();
+
+    if (typeof options.idleTimeoutMinutes === 'number') {
+      this.setIdleTimeoutMinutes(options.idleTimeoutMinutes);
+    }
   }
 
   getSession(): Session {
     return this.panSession;
+  }
+
+  async getCookieHeader(url: string): Promise<string> {
+    if (!isHttpUrl(url)) return '';
+    try {
+      const cookies = await this.panSession.cookies.get({ url });
+      if (cookies.length === 0) return '';
+      return cookies.map((c) => `${c.name}=${c.value}`).join('; ');
+    } catch {
+      return '';
+    }
   }
 
   getStates(): PanViewState[] {
@@ -297,18 +415,25 @@ export class PanViewManager {
   }
 
   async switchPan(panId: PanId): Promise<PanViewState> {
+    return this.switchPanInternal(panId);
+  }
+
+  private async switchPanInternal(panId: PanId, initialUrl?: string): Promise<PanViewState> {
     if (this.disposed) {
       return this.getState(panId);
     }
 
+    const now = Date.now();
     const prevPanId = this.activePanId;
-    const managed = this.ensureView(panId);
+    const managed = this.ensureView(panId, initialUrl);
+    managed.lastActiveAt = now;
     this.touchLru(panId);
     this.activePanId = panId;
 
     if (prevPanId && prevPanId !== panId) {
       const prevManaged = this.views.get(prevPanId);
       if (prevManaged) {
+        prevManaged.lastActiveAt = now;
         this.detachView(prevManaged);
       }
     }
@@ -324,14 +449,40 @@ export class PanViewManager {
     return snapshot;
   }
 
-  async openShare(panId: PanId, url: string): Promise<PanViewState> {
+  async openShare(panId: PanId, url: string, extractCode?: string): Promise<PanViewState> {
+    if (this.disposed) {
+      return this.getState(panId);
+    }
     if (!isHttpUrl(url)) {
       throw new Error('Only http:// and https:// URLs are allowed');
     }
-    const state = await this.switchPan(panId);
-    const managed = this.views.get(panId);
-    if (managed && !managed.view.webContents.isDestroyed()) {
-      void managed.view.webContents.loadURL(url).catch(() => undefined);
+
+    const sanitizedCode = sanitizeExtractCode(extractCode);
+    this.clearPendingAutofill(panId);
+    if (isValidUrlForPan(panId, url)) {
+      this.lastUrls.set(panId, url);
+    }
+    if (sanitizedCode) {
+      const token = ++this.autofillSeq;
+      this.pendingAutofills.set(panId, {
+        code: sanitizedCode,
+        token,
+        retryTimer: null,
+        retried: false
+      });
+    }
+
+    const alreadyMounted = (() => {
+      const existing = this.views.get(panId);
+      return Boolean(existing && !existing.view.webContents.isDestroyed());
+    })();
+
+    const state = await this.switchPanInternal(panId, alreadyMounted ? undefined : url);
+    if (alreadyMounted) {
+      const managed = this.views.get(panId);
+      if (managed && !managed.view.webContents.isDestroyed()) {
+        void managed.view.webContents.loadURL(url).catch(() => undefined);
+      }
     }
     return state;
   }
@@ -340,25 +491,46 @@ export class PanViewManager {
     if (!isHttpUrl(url)) {
       throw new Error('Only http:// and https:// URLs are allowed');
     }
+    this.clearPendingAutofill(panId);
     const managed = this.ensureView(panId);
+    managed.lastActiveAt = Date.now();
     this.touchLru(panId);
+    if (isValidUrlForPan(panId, url)) {
+      this.lastUrls.set(panId, url);
+    }
     if (!managed.view.webContents.isDestroyed()) {
       await managed.view.webContents.loadURL(url);
     }
   }
 
   async performAction(panId: PanId, action: PanNavAction): Promise<void> {
-    const managed = this.views.get(panId);
-    if (!managed || managed.view.webContents.isDestroyed()) return;
+    let managed = this.views.get(panId);
+    if (!managed || managed.view.webContents.isDestroyed()) {
+      if (
+        action === 'reload' &&
+        !this.disposed &&
+        this.visible &&
+        panId === this.activePanId
+      ) {
+        managed = this.ensureView(panId);
+        managed.lastActiveAt = Date.now();
+        this.touchLru(panId);
+        this.attachView(managed);
+        this.applyBounds(managed);
+      }
+      return;
+    }
     const wc = managed.view.webContents;
 
     switch (action) {
       case 'back':
+        this.clearPendingAutofill(panId);
         if (wc.navigationHistory.canGoBack()) {
           wc.navigationHistory.goBack();
         }
         break;
       case 'forward':
+        this.clearPendingAutofill(panId);
         if (wc.navigationHistory.canGoForward()) {
           wc.navigationHistory.goForward();
         }
@@ -384,18 +556,118 @@ export class PanViewManager {
     }
   }
 
+  restoreActiveIfNeeded(): PanViewState | null {
+    if (this.disposed || !this.visible || !this.activePanId) {
+      return null;
+    }
+    if (this.views.has(this.activePanId)) {
+      return null;
+    }
+    const managed = this.ensureView(this.activePanId);
+    managed.lastActiveAt = Date.now();
+    this.touchLru(this.activePanId);
+    this.attachView(managed);
+    this.applyBounds(managed);
+    this.login.schedule();
+    return this.getState(this.activePanId);
+  }
+
   setVisible(visible: boolean): void {
     this.visible = Boolean(visible);
     if (!this.activePanId) return;
-    const managed = this.views.get(this.activePanId);
-    if (!managed) return;
 
     if (this.visible) {
+      if (this.disposed) return;
+      let managed = this.views.get(this.activePanId);
+      if (!managed || managed.view.webContents.isDestroyed()) {
+        managed = this.ensureView(this.activePanId);
+        this.touchLru(this.activePanId);
+      }
+      managed.lastActiveAt = Date.now();
       this.attachView(managed);
       this.applyBounds(managed);
     } else {
+      const managed = this.views.get(this.activePanId);
+      if (!managed) return;
+      managed.lastActiveAt = Date.now();
       this.detachView(managed);
     }
+  }
+
+  setIdleTimeoutMinutes(minutes: number): void {
+    this.idleTimeoutMinutes = clampIdleTimeoutMinutes(minutes);
+    if (this.idleTimeoutMinutes <= 0 || this.disposed) {
+      if (this.idleSweepTimer) {
+        clearInterval(this.idleSweepTimer);
+        this.idleSweepTimer = null;
+      }
+      return;
+    }
+
+    if (!this.idleSweepTimer) {
+      this.idleSweepTimer = setInterval(() => {
+        if (!this.disposed) {
+          this.hibernateInactive();
+        }
+      }, IDLE_SWEEP_INTERVAL_MS);
+      this.idleSweepTimer.unref?.();
+    }
+  }
+
+  hibernateInactive(now: number = Date.now()): PanHibernateResult {
+    if (this.disposed || this.idleTimeoutMinutes <= 0) {
+      return {
+        evictedCount: 0,
+        evictedPanIds: [],
+        liveViewCount: this.views.size
+      };
+    }
+
+    const idleTimeoutMs = this.idleTimeoutMinutes * 60_000;
+    const evictedPanIds: PanId[] = [];
+
+    for (const [panId, managed] of Array.from(this.views.entries())) {
+      const isCurrentlyVisible = this.visible && panId === this.activePanId;
+      if (isCurrentlyVisible) continue;
+      if (this.hasOpenSubWindow(panId)) continue;
+      if (now - managed.lastActiveAt < idleTimeoutMs) continue;
+      if (this.evictView(panId)) {
+        evictedPanIds.push(panId);
+      }
+    }
+
+    return {
+      evictedCount: evictedPanIds.length,
+      evictedPanIds,
+      liveViewCount: this.views.size
+    };
+  }
+
+  hibernateAll(options?: { keepActive?: boolean }): PanHibernateResult {
+    const keepActive = options?.keepActive === true;
+    const evictedPanIds: PanId[] = [];
+
+    for (const panId of Array.from(this.views.keys())) {
+      if (keepActive && this.visible && panId === this.activePanId) continue;
+      if (this.hasOpenSubWindow(panId)) continue;
+      if (this.evictView(panId)) {
+        evictedPanIds.push(panId);
+      }
+    }
+
+    return {
+      evictedCount: evictedPanIds.length,
+      evictedPanIds,
+      liveViewCount: this.views.size
+    };
+  }
+
+  getRuntimeStats(): PanRuntimeStats {
+    return {
+      liveViewCount: this.views.size,
+      maxCachedViews: MAX_CACHED_VIEWS,
+      livePanIds: Array.from(this.views.keys())
+    };
   }
 
   triggerMenu(panId: PanId, commandId: string): void {
@@ -442,10 +714,8 @@ export class PanViewManager {
     void shell.openExternal(url);
   }
 
-  openSubWindow(url: string, parentPanId?: PanId, active = true): BrowserWindow | null {
-    if (this.disposed || !isHttpUrl(url)) return null;
-
-    const subWin = new BrowserWindow({
+  private createSubWindowOptions(active = true): Electron.BrowserWindowConstructorOptions {
+    return {
       width: 980,
       height: 700,
       show: active,
@@ -458,25 +728,34 @@ export class PanViewManager {
         nodeIntegration: false,
         sandbox: true
       }
-    });
+    };
+  }
 
+  private buildPopupWindowOpenHandler() {
+    return ({ url: nextUrl }: Electron.HandlerDetails): Electron.WindowOpenHandlerResponse => {
+      if (nextUrl === '' || nextUrl === 'about:blank' || isHttpUrl(nextUrl)) {
+        return {
+          action: 'allow',
+          overrideBrowserWindowOptions: this.createSubWindowOptions(true)
+        };
+      }
+      return { action: 'deny' };
+    };
+  }
+
+  private attachSubWindowLifecycle(subWin: BrowserWindow, parentPanId?: PanId): void {
     const wc = subWin.webContents;
     const wcId = wc.id;
     wc.setUserAgent(this.cleanUserAgent);
     this.subWindows.set(wcId, subWin);
     if (parentPanId) {
       this.subWindowParentPan.set(wcId, parentPanId);
+      this.subWindowOwners.set(subWin, parentPanId);
     }
 
-    wc.setWindowOpenHandler(({ url: nextUrl }) => {
-      if (isHttpUrl(nextUrl)) {
-        if (matchesScriptPattern(nextUrl)) {
-          this.openSubWindow(nextUrl, parentPanId, true);
-        } else {
-          void shell.openExternal(nextUrl);
-        }
-      }
-      return { action: 'deny' };
+    wc.setWindowOpenHandler(this.buildPopupWindowOpenHandler());
+    wc.on('did-create-window', (childWin) => {
+      this.attachSubWindowLifecycle(childWin, parentPanId);
     });
 
     wc.on('did-navigate', () => {
@@ -503,15 +782,20 @@ export class PanViewManager {
     subWin.on('closed', () => {
       this.subWindows.delete(wcId);
       this.subWindowParentPan.delete(wcId);
+      this.subWindowOwners.delete(subWin);
       this.pendingNonces.delete(wcId);
       this.injectedWebContents.delete(wcId);
       this.injectionEpochs.delete(wcId);
       this.gmXhrService.abortAllForOwner(String(wcId));
-      if (parentPanId) {
-        this.login.schedule();
-      }
+      this.login.schedule();
     });
+  }
 
+  openSubWindow(url: string, parentPanId?: PanId, active = true): BrowserWindow | null {
+    if (this.disposed || !isHttpUrl(url)) return null;
+
+    const subWin = new BrowserWindow(this.createSubWindowOptions(active));
+    this.attachSubWindowLifecycle(subWin, parentPanId);
     void subWin.loadURL(url).catch(() => undefined);
     return subWin;
   }
@@ -584,13 +868,20 @@ export class PanViewManager {
     return false;
   }
 
-  broadcastGmChange(change: { key: string; value?: unknown; deleted?: boolean }): void {
-    for (const managed of this.views.values()) {
+  broadcastGmChange(
+    change: { key: string; value?: unknown; deleted?: boolean },
+    scopePanId?: PanId
+  ): void {
+    const effectiveScope =
+      scopePanId ?? (change.key === 'baidu_access_token' ? 'baidu' : undefined);
+    for (const [panId, managed] of this.views.entries()) {
+      if (effectiveScope && panId !== effectiveScope) continue;
       if (!managed.view.webContents.isDestroyed()) {
         managed.view.webContents.send('gm:changed', change);
       }
     }
-    for (const subWin of this.subWindows.values()) {
+    for (const [wcId, subWin] of this.subWindows.entries()) {
+      if (effectiveScope && this.subWindowParentPan.get(wcId) !== effectiveScope) continue;
       if (!subWin.isDestroyed() && !subWin.webContents.isDestroyed()) {
         subWin.webContents.send('gm:changed', change);
       }
@@ -602,6 +893,14 @@ export class PanViewManager {
     this.login.dispose();
     this.disposed = true;
     this.gmXhrService.abortAll();
+
+    if (this.idleSweepTimer) {
+      clearInterval(this.idleSweepTimer);
+      this.idleSweepTimer = null;
+    }
+    for (const panId of Array.from(this.pendingAutofills.keys())) {
+      this.clearPendingAutofill(panId);
+    }
 
     if (this.willDownloadListener) {
       this.panSession.removeListener('will-download', this.willDownloadListener);
@@ -616,11 +915,19 @@ export class PanViewManager {
     }
     this.subWindows.clear();
     this.subWindowParentPan.clear();
+    this.subWindowOwners.clear();
 
-    for (const managed of Array.from(this.views.values())) {
+    for (const [panId, managed] of Array.from(this.views.entries())) {
       this.detachView(managed);
       if (!managed.view.webContents.isDestroyed()) {
         managed.view.webContents.close({ waitForBeforeUnload: false });
+      }
+      const state = this.states.get(panId);
+      if (state) {
+        state.mounted = false;
+        state.isLoading = false;
+        state.scriptReady = false;
+        state.menuCommands = [];
       }
     }
     this.views.clear();
@@ -680,16 +987,14 @@ export class PanViewManager {
 
       void (async () => {
         try {
-          const headers: Record<string, string> = {
-            'User-Agent': this.cleanUserAgent
-          };
-          if (isHttpUrl(pageUrl)) {
-            headers.Referer = pageUrl;
-          }
-          const cookies = await this.panSession.cookies.get({ url: downloadUrl });
-          if (cookies.length > 0) {
-            headers.Cookie = cookies.map((c) => `${c.name}=${c.value}`).join('; ');
-          }
+          const cookieHeader = await this.getCookieHeader(downloadUrl);
+          const headers = buildBrowserDownloadHeaders({
+            panId,
+            downloadUrl,
+            pageUrl,
+            cleanUserAgent: this.cleanUserAgent,
+            cookieHeader
+          });
 
           const snap = await this.downloadManager.enqueue({
             url: downloadUrl,
@@ -719,7 +1024,7 @@ export class PanViewManager {
     this.panSession.on('will-download', this.willDownloadListener);
   }
 
-  private ensureView(panId: PanId): ManagedPanView {
+  private ensureView(panId: PanId, initialUrl?: string): ManagedPanView {
     const existing = this.views.get(panId);
     if (existing && !existing.view.webContents.isDestroyed()) {
       return existing;
@@ -734,24 +1039,35 @@ export class PanViewManager {
         partition: PAN_SESSION_PARTITION,
         contextIsolation: true,
         nodeIntegration: false,
-        sandbox: true
+        sandbox: true,
+        backgroundThrottling: true
       }
     });
 
     const wc = view.webContents;
     const wcId = wc.id;
     wc.setUserAgent(this.cleanUserAgent);
+    if (!wc.isDestroyed()) {
+      wc.setAudioMuted(true);
+    }
 
     const managed: ManagedPanView = {
       panId,
       view,
       webContentsId: wcId,
-      attached: false
+      attached: false,
+      lastActiveAt: Date.now()
     };
 
     this.views.set(panId, managed);
     this.webContentsToPan.set(wcId, panId);
     this.touchLru(panId);
+
+    const state = this.states.get(panId);
+    if (state) {
+      state.mounted = true;
+      this.emitState(panId);
+    }
 
     wc.on('before-input-event', (event, input) => {
       if (
@@ -767,11 +1083,9 @@ export class PanViewManager {
       }
     });
 
-    wc.setWindowOpenHandler(({ url }) => {
-      if (isHttpUrl(url)) {
-        this.openSubWindow(url, panId, true);
-      }
-      return { action: 'deny' };
+    wc.setWindowOpenHandler(this.buildPopupWindowOpenHandler());
+    wc.on('did-create-window', (childWin) => {
+      this.attachSubWindowLifecycle(childWin, panId);
     });
 
     wc.on('did-start-loading', () => {
@@ -786,6 +1100,10 @@ export class PanViewManager {
       this.login.schedule();
     });
 
+    wc.on('did-finish-load', () => {
+      void this.tryAutofillPendingShare(panId, wc);
+    });
+
     wc.on('page-title-updated', (_event, title) => {
       const state = this.states.get(panId);
       if (!state) return;
@@ -793,7 +1111,12 @@ export class PanViewManager {
       this.emitState(panId);
     });
 
-    wc.on('did-navigate', () => {
+    wc.on('did-navigate', (_event, url) => {
+      managed.lastActiveAt = Date.now();
+      const nextUrl = (typeof url === 'string' && url) || wc.getURL();
+      if (nextUrl && !isShareUrlForPan(panId, nextUrl)) {
+        this.clearPendingAutofill(panId);
+      }
       this.bumpEpoch(wcId);
       this.injectedWebContents.delete(wcId);
       this.pendingNonces.delete(wcId);
@@ -815,11 +1138,15 @@ export class PanViewManager {
       this.login.schedule();
     });
 
-    wc.on('did-navigate-in-page', (_event, _url, isMainFrame) => {
+    wc.on('did-navigate-in-page', (_event, url, isMainFrame) => {
       if (!isMainFrame) return;
+      managed.lastActiveAt = Date.now();
+      const currentUrl = (typeof url === 'string' && url) || wc.getURL();
+      if (currentUrl && !isShareUrlForPan(panId, currentUrl)) {
+        this.clearPendingAutofill(panId);
+      }
       this.login.schedule();
       this.syncNavMetadata(panId, wc);
-      const currentUrl = wc.getURL();
       if (matchesScriptPattern(currentUrl) && !this.injectedWebContents.has(wcId)) {
         void this.injectIntoWebContents(wc, panId, false);
       }
@@ -833,10 +1160,25 @@ export class PanViewManager {
       this.gmXhrService.abortAllForOwner(String(wcId));
       if (this.views.get(panId)?.webContentsId === wcId) {
         this.views.delete(panId);
+        const idx = this.lruOrder.indexOf(panId);
+        if (idx !== -1) this.lruOrder.splice(idx, 1);
+        this.clearPendingAutofill(panId);
+        const curState = this.states.get(panId);
+        if (curState) {
+          curState.mounted = false;
+          curState.isLoading = false;
+          curState.scriptReady = false;
+          curState.menuCommands = [];
+          this.emitState(panId);
+        }
       }
     });
 
-    void wc.loadURL(meta.homeUrl).catch(() => undefined);
+    const targetUrl =
+      initialUrl && isHttpUrl(initialUrl)
+        ? initialUrl
+        : this.lastUrls.get(panId) ?? meta.homeUrl;
+    void wc.loadURL(targetUrl).catch(() => undefined);
     return managed;
   }
 
@@ -876,36 +1218,163 @@ export class PanViewManager {
     }
   }
 
+  private hasOpenSubWindow(panId: PanId): boolean {
+    for (const [subWin, ownerPanId] of this.subWindowOwners.entries()) {
+      if (ownerPanId === panId && !subWin.isDestroyed()) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  private clearPendingAutofill(panId: PanId): void {
+    const record = this.pendingAutofills.get(panId);
+    if (!record) return;
+    if (record.retryTimer) {
+      clearTimeout(record.retryTimer);
+      record.retryTimer = null;
+    }
+    this.pendingAutofills.delete(panId);
+  }
+
+  private async tryAutofillPendingShare(panId: PanId, wc: WebContents): Promise<void> {
+    const pending = this.pendingAutofills.get(panId);
+    if (!pending || this.disposed || wc.isDestroyed()) return;
+    if (this.views.get(panId)?.webContentsId !== wc.id) return;
+
+    const currentUrl = wc.getURL();
+    if (!currentUrl || !isShareUrlForPan(panId, currentUrl)) {
+      return;
+    }
+
+    const script = buildExtractCodeAutofillScript(pending.code);
+    if (!script) {
+      this.clearPendingAutofill(panId);
+      return;
+    }
+
+    const { token } = pending;
+    if (pending.retryTimer) {
+      return;
+    }
+
+    try {
+      const result = await wc.executeJavaScript(script, true);
+      const latest = this.pendingAutofills.get(panId);
+      if (!latest || latest.token !== token) return;
+
+      if (result === 'filled' || latest.retried) {
+        this.clearPendingAutofill(panId);
+        return;
+      }
+
+      latest.retried = true;
+      latest.retryTimer = setTimeout(() => {
+        latest.retryTimer = null;
+        if (this.disposed) return;
+        const current = this.pendingAutofills.get(panId);
+        if (!current || current.token !== token) return;
+        const live = this.views.get(panId);
+        if (!live || live.view.webContents.isDestroyed() || live.webContentsId !== wc.id) {
+          this.clearPendingAutofill(panId);
+          return;
+        }
+        void this.runAutofillRetry(panId, live.view.webContents, token);
+      }, AUTOFILL_RETRY_DELAY_MS);
+      latest.retryTimer.unref?.();
+    } catch {
+      const latest = this.pendingAutofills.get(panId);
+      if (latest && latest.token === token) {
+        this.clearPendingAutofill(panId);
+      }
+    }
+  }
+
+  private async runAutofillRetry(
+    panId: PanId,
+    wc: WebContents,
+    token: number
+  ): Promise<void> {
+    const pending = this.pendingAutofills.get(panId);
+    if (!pending || pending.token !== token || this.disposed || wc.isDestroyed()) {
+      return;
+    }
+
+    // Clear before awaiting so a concurrent did-finish-load cannot trigger a 3rd run
+    this.clearPendingAutofill(panId);
+
+    try {
+      const currentUrl = wc.getURL();
+      if (currentUrl && isShareUrlForPan(panId, currentUrl)) {
+        const script = buildExtractCodeAutofillScript(pending.code);
+        if (script) {
+          await wc.executeJavaScript(script, true);
+        }
+      }
+    } catch {
+      // Best-effort retry; silent fallback
+    }
+  }
+
+  private evictView(panId: PanId): boolean {
+    const managed = this.views.get(panId);
+    if (!managed) return false;
+
+    const wc = managed.view.webContents;
+    if (!wc.isDestroyed()) {
+      const currentUrl = wc.getURL();
+      if (currentUrl && isValidUrlForPan(panId, currentUrl)) {
+        this.lastUrls.set(panId, currentUrl);
+      }
+    }
+
+    this.views.delete(panId);
+    const idx = this.lruOrder.indexOf(panId);
+    if (idx !== -1) this.lruOrder.splice(idx, 1);
+
+    this.clearPendingAutofill(panId);
+    this.detachView(managed);
+    this.webContentsToPan.delete(managed.webContentsId);
+    this.pendingNonces.delete(managed.webContentsId);
+    this.injectedWebContents.delete(managed.webContentsId);
+    this.injectionEpochs.delete(managed.webContentsId);
+    this.gmXhrService.abortAllForOwner(String(managed.webContentsId));
+
+    if (!wc.isDestroyed()) {
+      wc.close({ waitForBeforeUnload: false });
+    }
+
+    const state = this.states.get(panId);
+    if (state) {
+      const preservedUrl = this.lastUrls.get(panId);
+      if (preservedUrl) {
+        state.url = preservedUrl;
+      }
+      state.mounted = false;
+      state.isLoading = false;
+      state.scriptReady = false;
+      state.menuCommands = [];
+      this.emitState(panId);
+    }
+
+    return true;
+  }
+
   private evictIfNeeded(incomingPanId: PanId): void {
     while (this.views.size >= MAX_CACHED_VIEWS) {
-      const candidate = this.lruOrder.find(
-        (id) => id !== this.activePanId && id !== incomingPanId && this.views.has(id)
-      );
+      const candidate =
+        this.lruOrder.find(
+          (id) =>
+            id !== this.activePanId &&
+            id !== incomingPanId &&
+            this.views.has(id) &&
+            !this.hasOpenSubWindow(id)
+        ) ??
+        this.lruOrder.find(
+          (id) => id !== this.activePanId && id !== incomingPanId && this.views.has(id)
+        );
       if (!candidate) break;
-
-      const managed = this.views.get(candidate)!;
-      this.views.delete(candidate);
-      const idx = this.lruOrder.indexOf(candidate);
-      if (idx !== -1) this.lruOrder.splice(idx, 1);
-
-      this.detachView(managed);
-      this.webContentsToPan.delete(managed.webContentsId);
-      this.pendingNonces.delete(managed.webContentsId);
-      this.injectedWebContents.delete(managed.webContentsId);
-      this.injectionEpochs.delete(managed.webContentsId);
-      this.gmXhrService.abortAllForOwner(String(managed.webContentsId));
-
-      if (!managed.view.webContents.isDestroyed()) {
-        managed.view.webContents.close({ waitForBeforeUnload: false });
-      }
-
-      const state = this.states.get(candidate);
-      if (state) {
-        state.isLoading = false;
-        state.scriptReady = false;
-        state.menuCommands = [];
-        this.emitState(candidate);
-      }
+      this.evictView(candidate);
     }
   }
 
@@ -918,6 +1387,10 @@ export class PanViewManager {
   }
 
   private attachView(managed: ManagedPanView): void {
+    const wc = managed.view.webContents;
+    if (!wc.isDestroyed()) {
+      wc.setAudioMuted(false);
+    }
     if (managed.attached || this.mainWindow.isDestroyed()) return;
     try {
       this.mainWindow.contentView.addChildView(managed.view);
@@ -928,6 +1401,10 @@ export class PanViewManager {
   }
 
   private detachView(managed: ManagedPanView): void {
+    const wc = managed.view.webContents;
+    if (!wc.isDestroyed()) {
+      wc.setAudioMuted(true);
+    }
     if (!managed.attached || this.mainWindow.isDestroyed()) return;
     try {
       this.mainWindow.contentView.removeChildView(managed.view);
@@ -949,7 +1426,12 @@ export class PanViewManager {
     const meta = getPanMeta(panId);
 
     const url = wc.getURL();
-    if (url) state.url = url;
+    if (url) {
+      state.url = url;
+      if (isValidUrlForPan(panId, url)) {
+        this.lastUrls.set(panId, url);
+      }
+    }
     const title = wc.getTitle();
     if (title) state.title = title;
     else if (!state.title) state.title = meta.name;
