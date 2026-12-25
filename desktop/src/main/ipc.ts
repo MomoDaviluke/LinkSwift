@@ -1333,9 +1333,21 @@ export function registerIpcHandlers(deps: RegisterIpcDeps): IpcBridgeHandle {
 
   handleMain('download:cancel', (_event, id) => downloadManager.cancel(String(id ?? '')));
 
-  handleMain('download:remove', (_event, id, deleteFile) =>
-    downloadManager.remove(String(id ?? ''), Boolean(deleteFile))
-  );
+  handleMain('download:remove', async (_event, id, deleteFile) => {
+    const taskId = String(id ?? '');
+    const removed = await downloadManager.remove(taskId, Boolean(deleteFile));
+    // A paused task has no runner to send a final snapshot to the open web dialog.
+    const owner = panTasks.getOwner(taskId);
+    if (removed && owner) {
+      panTasks.forget(taskId);
+      if (!owner.webContents.isDestroyed()) {
+        owner.webContents.send('gm:download-progress', {
+          id: taskId, status: 'canceled', errorMessage: '下载任务已删除'
+        });
+      }
+    }
+    return removed;
+  });
 
   handleMain('download:list', () => downloadManager.list().map(redactSnapshotForIpc));
 
@@ -1695,14 +1707,25 @@ export function registerIpcHandlers(deps: RegisterIpcDeps): IpcBridgeHandle {
     return redactSnapshotForIpc(snap);
   });
 
-  handlePan('gm:cancel-download', (event, rawTaskId) => {
+  handlePan('gm:control-download', async (event, rawTaskId, action) => {
     if (typeof rawTaskId !== 'string' || !rawTaskId) return false;
     const owner = panTasks.getOwner(rawTaskId);
     if (!owner || owner.senderId !== event.sender.id) {
       return false;
     }
+    if (action === 'resume') return downloadManager.resume(rawTaskId);
+    if (action === 'pause') return downloadManager.pause(rawTaskId);
+    if (action !== 'detach') return false;
     panTasks.forget(rawTaskId);
-    return downloadManager.cancel(rawTaskId);
+    const paused = await downloadManager.pause(rawTaskId).catch(() => false);
+    sendToast({
+      id: randomUUID(),
+      level: paused ? 'info' : 'error',
+      text: paused ? '已暂停增强下载，可在下载中心继续' : '未能暂停，请在下载中心检查任务状态',
+      actionLabel: '查看下载',
+      actionRoute: 'downloads'
+    });
+    return paused;
   });
 
   return {

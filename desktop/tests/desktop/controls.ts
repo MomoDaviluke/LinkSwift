@@ -6,7 +6,7 @@ declare global {
 
 // This function runs in the sandboxed shell. All mutations go through actual React
 // controls. The read-only download:list IPC is used to correlate task IDs/progress.
-export async function exercise(stage: string, origin: string) {
+export async function exercise(stage: string, origin: string, soakSeconds = 0) {
   const api = window.linkswift;
   const wait = async <T>(what: string, read: () => T | Promise<T>) => {
     const until = Date.now() + 12_000;
@@ -69,7 +69,29 @@ export async function exercise(stage: string, origin: string) {
     await wait('保存紧凑模式', async () => (await api.app.getConfig()).downloadDensity === 'compact');
   }
   const files = ['resume.bin', 'expiring.bin'];
+  const removeFromRow = async (file: string) => {
+    const remove = button('删除', card(file)!.querySelector('.task-quick')!);
+    if (!remove) throw new Error('Missing visible delete action for ' + file);
+    const original = window.confirm;
+    const exists = async () => (await api.download.list()).some(t => t.filename === file);
+    try {
+      let prompt = '';
+      window.confirm = message => { prompt = String(message); return false; };
+      remove.click();
+      if (!prompt.includes(file) || !await exists()) throw new Error('Unsafe deletion: ' + file);
+      window.confirm = () => true;
+      remove.click();
+      await wait('移除 ' + file, async () => !card(file) && !await exists());
+    } finally {
+      window.confirm = original;
+    }
+  };
   if (stage === 'pause') {
+    await create('discard.bin');
+    await rowWith('discard.bin', '下载中');
+    await wait('已写入部分数据', async () => (await api.download.list()).some(t =>
+      t.filename === 'discard.bin' && t.downloadedBytes > 0));
+    await removeFromRow('discard.bin');
     for (const file of files) {
       await create(file);
       const row = await rowWith(file, '下载中');
@@ -114,6 +136,26 @@ export async function exercise(stage: string, origin: string) {
     await completed(file);
   }
 
+  await create('keep.bin');
+  if (soakSeconds) {
+    await rowWith('keep.bin', '下载中');
+    const deadline = Date.now() + soakSeconds * 2000;
+    while (Date.now() < deadline && card('keep.bin')?.getAttribute('data-status') === 'downloading') {
+      await new Promise(resolve => setTimeout(resolve, 1000));
+    }
+  }
+  await completed('keep.bin');
+  const originalConfirm = window.confirm;
+  try {
+    let question = '';
+    window.confirm = text => { question = String(text); return false; };
+    button('清空全部已完成记录')!.click();
+    if (!question.includes('3 条') || !question.includes('保留') ||
+        (await api.download.list()).filter(t => t.status === 'completed').length !== 3) {
+      throw new Error('Clear history must confirm the full count and preserve local files');
+    }
+  } finally { window.confirm = originalConfirm; }
+  await removeFromRow('keep.bin');
   await create('retry.bin');
   const failed = await rowWith('retry.bin', '下载异常');
   if (!failed.querySelector('.task-callout.error')?.textContent?.includes('404')) {

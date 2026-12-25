@@ -25,7 +25,7 @@ interface PanRuntimeBridge {
   onXhrEvent(cb: (event: GmXhrEvent) => void): Unsubscribe;
   getAutoInterceptSync(): boolean;
   enqueueDownload(input: EnqueueDownloadInput): Promise<DownloadTaskSnapshot>;
-  cancelDownload(id: string): Promise<boolean>;
+  controlDownload(id: string, action: 'pause' | 'resume' | 'detach'): Promise<boolean>;
   onTaskProgress(taskId: string, cb: (snapshot: DownloadTaskSnapshot) => void): Unsubscribe;
   onLinkRefresh(taskId: string, cb: (event: LinkRefreshEvent) => void): Unsubscribe;
   notifyScriptReady(): void;
@@ -110,7 +110,7 @@ function buildBridge(initialSnapshot?: Record<string, unknown>): PanRuntimeBridg
     },
     enqueueDownload: (input: EnqueueDownloadInput): Promise<DownloadTaskSnapshot> =>
       ipcRenderer.invoke('gm:enqueue-download', input),
-    cancelDownload: (id: string): Promise<boolean> => ipcRenderer.invoke('gm:cancel-download', id),
+    controlDownload: (id, action) => ipcRenderer.invoke('gm:control-download', id, action),
     onTaskProgress: (
       taskId: string,
       cb: (snapshot: DownloadTaskSnapshot) => void

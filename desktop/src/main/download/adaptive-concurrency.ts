@@ -32,6 +32,8 @@ const SIGNAL_DEBOUNCE_MS = 1_000;
 const MIN_COOLDOWN_MS = 1_000;
 const MAX_COOLDOWN_MS = 60_000;
 const MIN_PROBE_THROUGHPUT_BPS = 32 * 1024;
+const RECHECK_MS = 20_000;
+const FAILED_RECHECK_MS = 60_000;
 
 function normalizeMaxThreads(maxThreads: number): number {
   if (!Number.isFinite(maxThreads)) {
@@ -64,6 +66,9 @@ export class AdaptiveConcurrencyController {
   private cooldownUntil = -Infinity;
   private lastBackoffAt = -Infinity;
   private pendingCooldownProbe = false;
+  private nextProbeAt = Infinity;
+  private changeDirection = 0;
+  private trial: { previous: number; firstBps?: number } | null = null;
 
   constructor(options: AdaptiveConcurrencyOptions) {
     this.enabled = Boolean(options.enabled);
@@ -120,6 +125,15 @@ export class AdaptiveConcurrencyController {
     return Math.floor(index / STAGGER_BATCH_SIZE) * STAGGER_STEP_MS;
   }
 
+  private hold(now: number, speed: number, delay = RECHECK_MS): void {
+    this.state = 'steady';
+    this.baselineBps = speed;
+    this.lowGainStreak = 0;
+    this.changeDirection = 0;
+    this.nextProbeAt = now + delay;
+    this.trial = null;
+  }
+
   onSample(totalBytesPerSec: number, context: AdaptiveSampleContext): number {
     if (!this.enabled) {
       return this.targetThreads;
@@ -134,6 +148,7 @@ export class AdaptiveConcurrencyController {
       return this.targetThreads;
     }
 
+    const throughput = Number.isFinite(totalBytesPerSec) ? Math.max(0, totalBytesPerSec) : 0;
     if (
       context.speedLimited ||
       !context.hasPendingWork ||
@@ -141,16 +156,51 @@ export class AdaptiveConcurrencyController {
       context.hasRecentProgress === false
     ) {
       this.lastSampleAt = currentNow;
+      this.changeDirection = 0;
+      if (this.trial) {
+        this.targetThreads = this.trial.previous;
+        this.hold(currentNow, this.baselineBps ?? throughput, FAILED_RECHECK_MS);
+      }
       return this.targetThreads;
     }
 
     this.lastSampleAt = currentNow;
 
-    if (this.state === 'steady') {
+    if (this.state === 'steady' && this.baselineBps !== null) {
+      if (this.trial) {
+        // Compare two samples against the speed just before adding workers.
+        if (this.trial.firstBps === undefined) {
+          this.trial.firstBps = throughput;
+          return this.targetThreads;
+        }
+        const sustained = Math.min(this.trial.firstBps, throughput);
+        if (sustained < this.baselineBps * (1 + this.minGainRatio)) {
+          this.targetThreads = this.trial.previous;
+          this.hold(currentNow, this.baselineBps, FAILED_RECHECK_MS);
+          return this.targetThreads;
+        }
+        this.baselineBps = (this.trial.firstBps + throughput) / 2;
+        this.trial = null;
+        this.state = 'ramp_up';
+        this.targetThreads = Math.min(this.maxThreads, this.targetThreads + this.stepUp);
+        return this.targetThreads;
+      }
+      if (throughput < MIN_PROBE_THROUGHPUT_BPS || this.targetThreads >= this.maxThreads ||
+          context.activeWorkers !== this.targetThreads) {
+        this.changeDirection = 0;
+        return this.targetThreads;
+      }
+      const delta = throughput - this.baselineBps;
+      const direction = Math.abs(delta) >= this.baselineBps * 0.25 ? Math.sign(delta) : 0;
+      const changed = direction !== 0 && direction === this.changeDirection;
+      this.changeDirection = direction;
+      if (currentNow >= this.nextProbeAt || changed) {
+        this.trial = { previous: this.targetThreads };
+        this.baselineBps = throughput;
+        this.targetThreads = Math.min(this.maxThreads, this.targetThreads + this.stepUp);
+      }
       return this.targetThreads;
     }
-
-    const throughput = Number.isFinite(totalBytesPerSec) ? Math.max(0, totalBytesPerSec) : 0;
 
     if (this.baselineBps === null) {
       if (throughput <= 0) {
@@ -188,13 +238,12 @@ export class AdaptiveConcurrencyController {
       this.lowGainStreak = 0;
       this.baselineBps = Math.max(this.baselineBps, throughput);
       this.targetThreads = Math.min(this.maxThreads, this.targetThreads + this.stepUp);
-    } else if (gainRatio < this.holdGainRatio) {
-      this.lowGainStreak += 1;
-      if (this.lowGainStreak >= 2) {
-        this.state = 'steady';
-      }
     } else {
-      this.lowGainStreak = 0;
+      // Give marginal gains four samples to settle instead of waiting forever.
+      this.lowGainStreak += gainRatio < this.holdGainRatio ? 1 : 0.5;
+      if (this.lowGainStreak >= 2) {
+        this.hold(currentNow, throughput);
+      }
     }
 
     return this.targetThreads;
@@ -223,6 +272,7 @@ export class AdaptiveConcurrencyController {
       this.state = 'ramp_up';
       this.baselineBps = null;
       this.pendingCooldownProbe = true;
+      this.trial = null;
 
       const decreased = Math.floor(this.targetThreads * this.backoffFactor);
       this.targetThreads = clamp(decreased, this.getMinFloor(), this.maxThreads);
@@ -241,12 +291,9 @@ export class AdaptiveConcurrencyController {
     }
 
     if (this.maxThreads !== previousMax) {
-      this.baselineBps = null;
-      this.lowGainStreak = 0;
-    }
-
-    if (this.maxThreads > previousMax && this.targetThreads === previousMax && this.state === 'steady') {
+      this.trial = null;
       this.state = 'ramp_up';
+      this.baselineBps = null;
       this.lowGainStreak = 0;
     }
 

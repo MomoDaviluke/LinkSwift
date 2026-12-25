@@ -16,7 +16,7 @@ export interface TransferMetrics {
 type LogEvent = 'concurrency' | 'retry' | 'sample' | 'probe' | DownloadTaskSnapshot['status'];
 
 type Details = {
-  reason?: 'throttle' | 'reset_storm' | 'ramp_up';
+  reason?: 'throttle' | 'reset_storm' | 'ramp_up' | 'probe_rollback';
   previousTarget?: number;
   operation?: string;
   source?: 'script' | 'browser' | 'direct';

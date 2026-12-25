@@ -28,13 +28,13 @@ const { SettingsView } = await vi.importActual<{
   }>;
 }>('../../src/renderer/components/SettingsView');
 
-function renderTask(status: DownloadTaskSnapshot['status'], errorMessage?: string): string {
+function renderTask(status: DownloadTaskSnapshot['status'], errorMessage?: string, overrides: Partial<DownloadTaskSnapshot> = {}): string {
   const task: DownloadTaskSnapshot = {
     id: 'fixture', url: 'https://example.invalid/sample', filename: 'sample.bin',
     saveDir: 'fixture', targetPath: 'fixture/sample.bin', headers: {}, status,
     totalBytes: 1024, downloadedBytes: 256, speedBps: 0, etaSeconds: null,
     threads: 1, supportsRange: true, segments: [], createdAt: 1, updatedAt: 1,
-    errorMessage
+    errorMessage, ...overrides
   };
   return renderToStaticMarkup(createElement(DownloadCenter, {
     tasks: [task], totalSpeedBps: 0, speedHistory: [0, 0]
@@ -42,6 +42,21 @@ function renderTask(status: DownloadTaskSnapshot['status'], errorMessage?: strin
 }
 
 describe('download task recovery', () => {
+  it('distinguishes end-to-end speed from live speed and tolerates missing history', () => {
+    const html = renderTask('completed', undefined, {
+      downloadedBytes: 120 * 1024 ** 2, totalBytes: 120 * 1024 ** 2, completedAt: 60001
+    });
+    expect(html).toContain('均速');
+    expect(html).toContain('2.0 MB/s');
+    expect(html).toContain('1分00秒');
+    expect(renderTask('completed')).not.toContain('NaN');
+  });
+
+  it('reserves 100 percent for completed files', () => {
+    const html = renderTask('downloading', undefined, { totalBytes: 100000, downloadedBytes: 99999 });
+    expect(html).toContain('99.9%');
+    expect(html).not.toContain('aria-valuenow="100"');
+  });
   it('keeps HTTP 404 as one retryable task, not an expired link', () => {
     const html = renderTask('error', 'HTTP 404');
     expect(html.match(/<article /g)).toHaveLength(1);
@@ -293,7 +308,7 @@ describe('SettingsView adaptive concurrency toggle', () => {
 });
 
 describe('server speed-cap diagnostics', () => {
-  it('detects Quark sp=100 per-stream server cap and returns actionable hint without leaking URL secrets', () => {
+  it('treats Quark sp as a hint, not a measured speed, without leaking URL secrets', () => {
     const info = detectServerSpeedCap({
       panId: 'quark',
       url: 'https://dl-pc-zb.drive.quark.cn/path?sp=100&src_auth_key=TOP_SECRET_999&ork=SECRET_ORK',
@@ -302,10 +317,10 @@ describe('server speed-cap diagnostics', () => {
     });
     expect(info).not.toBeNull();
     expect(info!.perStreamKbps).toBe(100);
-    expect(info!.label).toBe('源站单流限速 ~100 KB/s');
-    expect(info!.hint).toContain('转存');
-    expect(info!.hint).toContain('会员');
-    expect(info!.hint).toContain('64');
+    expect(info!.label).toBe('疑似单流限速（sp=100）');
+    expect(info!.hint).toContain('实际');
+    expect(info!.hint).toContain('单连接');
+    expect(info!.hint).not.toContain('64');
     for (const secret of ['TOP_SECRET_999', 'SECRET_ORK', 'src_auth_key', 'dl-pc-zb']) {
       expect(info!.label).not.toContain(secret);
       expect(info!.hint).not.toContain(secret);
@@ -345,7 +360,7 @@ describe('server speed-cap diagnostics', () => {
     });
     expect(info).not.toBeNull();
     expect(info!.perStreamKbps).toBe(200);
-    expect(info!.label).toBe('源站单流限速 ~200 KB/s');
+    expect(info!.label).toBe('疑似单流限速（sp=200）');
   });
 
   it('falls back to finalUrl when url has no sp= query parameter', () => {
@@ -358,6 +373,6 @@ describe('server speed-cap diagnostics', () => {
     });
     expect(info).not.toBeNull();
     expect(info!.perStreamKbps).toBe(100);
-    expect(info!.label).toBe('源站单流限速 ~100 KB/s');
+    expect(info!.label).toBe('疑似单流限速（sp=100）');
   });
 });

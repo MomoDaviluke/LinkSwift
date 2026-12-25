@@ -2655,7 +2655,10 @@ export class TaskRunner {
             hasRecentProgress
           });
           if (targetThreads !== prevTargetThreads) {
-            this.log?.record('concurrency', { reason: 'ramp_up', previousTarget: prevTargetThreads, targetThreads });
+            this.log?.record('concurrency', {
+              reason: targetThreads > prevTargetThreads ? 'ramp_up' : 'probe_rollback',
+              previousTarget: prevTargetThreads, targetThreads
+            });
           }
           if (targetThreads > this.activeWorkerCount && hasPendingWork) {
             const pendingSegments = this.snapshot.segments.filter((s) => s.state === 'pending').length;

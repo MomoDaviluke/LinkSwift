@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmdirSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
@@ -370,6 +370,14 @@ describe('DownloadManager', () => {
     await waitFor(() => manager.list().find((x) => x.id === fastTask.id)?.status === 'completed');
     const fastSnap = manager.list().find((x) => x.id === fastTask.id)!;
     expect(existsSync(fastSnap.targetPath)).toBe(true);
+    // A directory in place of the file cannot be unlinked. Keep the task for retry.
+    const moved = fastSnap.targetPath + '.saved';
+    renameSync(fastSnap.targetPath, moved);
+    mkdirSync(fastSnap.targetPath);
+    await expect(manager.remove(fastTask.id, true)).rejects.toThrow();
+    expect(manager.list().some(t => t.id === fastTask.id)).toBe(true);
+    rmdirSync(fastSnap.targetPath);
+    renameSync(moved, fastSnap.targetPath);
     expect(await manager.remove(fastTask.id, true)).toBe(true);
     expect(existsSync(fastSnap.targetPath)).toBe(false);
     expect(manager.list().find((x) => x.id === fastTask.id)).toBeUndefined();

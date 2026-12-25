@@ -50,7 +50,8 @@ function makeHarness(opts: { panId?: string; page?: string; fsId?: unknown; auto
   const refreshListeners = new Map<string, Set<RefreshListener>>();
   const unsubscribedProgress = vi.fn();
   const unsubscribedRefresh = vi.fn();
-  const cancelDownload = vi.fn();
+  const controlDownload = vi.fn(async (_id: string, _action: string) => true);
+  const button = { textContent: '', disabled: false, onclick: null as null | ((event: Event) => void) };
   const enqueueDownload = vi.fn(async (_input: Record<string, unknown>) => opts.initial ?? { id: 'task-1', status: 'queued', totalBytes: 1024, downloadedBytes: 0 });
 
   const mockBridge = {
@@ -67,7 +68,7 @@ function makeHarness(opts: { panId?: string; page?: string; fsId?: unknown; auto
     xhrAbort: () => {},
     getAutoInterceptSync: () => opts.auto ?? true,
     enqueueDownload,
-    cancelDownload,
+    controlDownload,
     notifyScriptReady: () => {},
     onTaskProgress: (taskId: string, cb: ProgressListener) => {
       let set = progressListeners.get(taskId);
@@ -101,6 +102,7 @@ function makeHarness(opts: { panId?: string; page?: string; fsId?: unknown; auto
     }
   };
   const context = vm.createContext({
+    document: { querySelector: (selector: string) => selector.includes('type="stop"') ? button : null },
     window: sandboxWindow,
     Blob,
     Uint8Array,
@@ -121,7 +123,8 @@ function makeHarness(opts: { panId?: string; page?: string; fsId?: unknown; auto
   return {
     dir,
     enqueueDownload,
-    cancelDownload,
+    controlDownload,
+    button,
     unsubscribedProgress,
     unsubscribedRefresh,
     download,
@@ -160,6 +163,36 @@ async function settleState(promise: Promise<DownloadResult>): Promise<'pending' 
 }
 
 describe('script-injector download bridge refresh lifecycle', () => {
+  it.each([true, false])('pauses on dialog close even before enqueue resolves (%s)', async early => {
+    const h = makeHarness();
+    try {
+      const task = h.download({ index: '0', name: 'movie.bin' });
+      if (!early) await settleState(task);
+      task.abort!();
+      task.abort!();
+      await settleState(task);
+      expect(h.controlDownload).toHaveBeenCalledExactlyOnceWith('task-1', 'detach');
+      expect(h.progressListenerCount('task-1')).toBe(0);
+    } finally { h.cleanup(); }
+  });
+
+  it('toggles pause and resume on the same enhanced task without another enqueue', async () => {
+    const h = makeHarness();
+    try {
+      const task = h.download({ index: '0', name: 'movie.bin' });
+      await settleState(task);
+      expect(h.button.textContent).toBe('暂停');
+      await h.button.onclick!(new Event('click'));
+      expect(h.controlDownload).toHaveBeenCalledWith('task-1', 'pause');
+      h.progress('task-1', { id: 'task-1', status: 'paused', downloadedBytes: 512 });
+      expect(h.button.textContent).toBe('继续');
+      await h.button.onclick!(new Event('click'));
+      expect(h.controlDownload).toHaveBeenCalledWith('task-1', 'resume');
+      h.progress('task-1', { id: 'task-1', status: 'completed' });
+      await expect(task).resolves.toMatchObject({ status: 200 });
+      expect(h.enqueueDownload).toHaveBeenCalledTimes(1);
+    } finally { h.cleanup(); }
+  });
   it('passes sourceRef for a Baidu drive file and waits through expired until completed', async () => {
     const harness = makeHarness({ fsId: 123456789 });
     try {

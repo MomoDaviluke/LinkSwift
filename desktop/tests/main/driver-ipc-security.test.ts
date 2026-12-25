@@ -80,6 +80,7 @@ function makeMainEvent() {
   return {
     sender: {
       id: 100,
+      send: vi.fn(),
       isDestroyed: () => false,
       mainFrame
     },
@@ -133,6 +134,9 @@ function createHarness(options?: { webDavFetch?: WebDavFetch }) {
   const enqueuedInputs: EnqueueDownloadInput[] = [];
   const storedTasks: DownloadTaskSnapshot[] = [];
   const downloadManager = {
+    pause: vi.fn(async () => true),
+    resume: vi.fn(async () => true),
+    remove: vi.fn(async () => true),
     enqueue: vi.fn(async (input: EnqueueDownloadInput) => {
       enqueuedInputs.push(input);
       const task: DownloadTaskSnapshot = {
@@ -250,6 +254,7 @@ function createHarness(options?: { webDavFetch?: WebDavFetch }) {
 
   return {
     ipcHandle,
+    mainEvent,
     mainWindow,
     driverRegistry,
     webdavMountStore,
@@ -279,6 +284,38 @@ describe('driver and webdav IPC security', () => {
     while (tempDirs.length > 0) {
       rmSync(tempDirs.pop()!, { recursive: true, force: true });
     }
+  });
+
+  it('releases a paused web control when the shell removes the task', async () => {
+    const h = createHarness();
+    try {
+      const task = await h.call('gm:enqueue-download', { url: 'https://example.com/test.bin' }) as DownloadTaskSnapshot;
+      await h.call('gm:control-download', task.id, 'pause');
+      expect(await h.call('download:remove', task.id, false)).toBe(true);
+      expect(h.mainEvent.sender.send).toHaveBeenCalledWith('gm:download-progress',
+        expect.objectContaining({ id: task.id, status: 'canceled' }));
+      expect(await h.call('gm:control-download', task.id, 'resume')).toBe(false);
+    } finally { h.ipcHandle.dispose(); }
+  });
+
+  it('limits enhanced controls to the owning page and releases ownership on close', async () => {
+    const h = createHarness();
+    try {
+      const task = await h.call('gm:enqueue-download', { url: 'https://example.com/test.bin' }) as DownloadTaskSnapshot;
+      const channel = 'gm:control-download';
+      for (const action of ['pause', 'resume', 'detach']) {
+        expect(await h.callForeign(channel, task.id, action)).toBe(false);
+      }
+      expect(await h.call(channel, task.id, 'cancel')).toBe(false);
+      expect(h.downloadManager.pause).not.toHaveBeenCalled();
+      expect(h.downloadManager.resume).not.toHaveBeenCalled();
+      expect(await h.call(channel, task.id, 'pause')).toBe(true);
+      expect(await h.call(channel, task.id, 'resume')).toBe(true);
+      expect(await h.call(channel, task.id, 'detach')).toBe(true);
+      expect(await h.call(channel, task.id, 'resume')).toBe(false);
+      expect(h.downloadManager.pause).toHaveBeenCalledTimes(2);
+      expect(h.downloadManager.resume).toHaveBeenCalledTimes(1);
+    } finally { h.ipcHandle.dispose(); }
   });
 
   it('enqueues native downloads with secret auth headers strictly in main and leaks zero secrets to renderer', async () => {

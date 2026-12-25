@@ -12,6 +12,7 @@ import { createPanSessionCookieBridge, PAN_SESSION_PARTITION } from '../../src/m
 import { ConfigStore, resolveEffectiveSpeedLimitBps } from '../../src/main/store/config-store';
 import { GMStore } from '../../src/main/store/gm-store';
 import { exercise } from './controls';
+import { buildInjectionBundle } from '../../src/main/pan/script-injector';
 
 const root = join(__dirname, '..', '..');
 const profile = join(root, 'profile');
@@ -19,6 +20,50 @@ const downloads = join(root, 'downloads');
 const stage = process.env.LINKSWIFT_QA_STAGE;
 const port = Number(process.env.LINKSWIFT_QA_PORT);
 const result = join(root, stage === 'pause' ? 'pause.json' : 'resume.json');
+const nonce = 'offline-script-download-test';
+
+async function checkEnhancedDownload(pan: BrowserWindow, shell: BrowserWindow, manager: IDownloadEngine) {
+  await pan.loadURL('data:text/html,<html><head></head><body></body></html>');
+  const run = (code: string) => pan.webContents.executeJavaScript(code);
+  await run(buildInjectionBundle(join(process.cwd(), 'resources/vendor'), { nonce, panId: 'quark' }));
+  await run(`
+    SL.base.showMainDialog('增强下载', '<div class="item" data-index="0"><div class="downing"><button type="stop">取消下载</button></div></div>', '');
+    void SL.base.download('http://127.0.0.1:${port}/script.bin', {}, { index: '0', name: 'script.bin' });
+  `);
+  const wait = async (status: string, bytes = 0) => {
+    const deadline = Date.now() + 25000;
+    while (Date.now() < deadline) {
+      const task = manager.list().find(t => t.filename === 'script.bin');
+      if (task?.status === status && task.downloadedBytes >= bytes) return task;
+      await new Promise(resolve => setTimeout(resolve, 80));
+    }
+    throw new Error('Enhanced download timeout: ' + status);
+  };
+  const first = await wait('downloading', 1);
+  const stop = 'document.querySelector(\'.pl-popup button[type="stop"]\')';
+  assert.equal(await run(stop + '.textContent'), '暂停');
+  await run(stop + '.click()');
+  const paused = await wait('paused');
+  assert.equal(await run(stop + '.textContent'), '继续');
+  await run(stop + '.click()');
+  await wait('downloading', paused.downloadedBytes + 1);
+  await run("document.querySelector('.pl-popup .pl-close').click()");
+  const closed = await wait('paused', paused.downloadedBytes + 1);
+  assert.equal(closed.id, first.id);
+  assert.equal(closed.source, 'script');
+  writeFileSync(join(root, 'script-offsets.json'), JSON.stringify(closed.segments));
+  await shell.webContents.executeJavaScript(`(async () => {
+    for (let i = 0; i < 100; i++) {
+      const row = [...document.querySelectorAll('.task-card')].find(el => el.querySelector('.task-filename')?.textContent === 'script.bin');
+      const resume = [...(row?.querySelectorAll('button') || [])].find(b => b.textContent.trim() === '继续');
+      if (resume) return resume.click();
+      await new Promise(r => setTimeout(r, 50));
+    }
+    throw new Error('Missing desktop resume after dialog close');
+  })()`);
+  assert.equal((await wait('completed')).id, first.id);
+  console.log('PASS: enhanced download pause, resume, dialog close and shell resume, saved bytes', closed.downloadedBytes);
+}
 
 async function run(): Promise<{ workerPid: number; driverFetchVerified: boolean }> {
   assert(stage === 'pause' || stage === 'resume');
@@ -70,6 +115,12 @@ async function run(): Promise<{ workerPid: number; driverFetchVerified: boolean 
 
   const configStore = new ConfigStore(join(profile, 'config.json'), downloads);
   const gmStore = new GMStore(join(profile, 'gm-store.json'));
+  const pan = stage === 'resume' ? new BrowserWindow({
+    show: false, webPreferences: {
+      preload: join(__dirname, '../preload/pan-preload.cjs'), sandbox: true, contextIsolation: true
+    }
+  }) : null;
+  gmStore.set('setting_init', { version: '1.1.4' });
   const config = configStore.get();
   let ipc: ReturnType<typeof registerIpcHandlers> | null = null;
   const downloadManager = new UtilityDownloadEngineProxy({
@@ -107,7 +158,11 @@ async function run(): Promise<{ workerPid: number; driverFetchVerified: boolean 
       restoreActiveIfNeeded: () => null,
       hibernateAll: () => ({ evictedCount: 0, evictedPanIds: [], liveViewCount: 0 }),
       getRuntimeStats: () => ({ liveViewCount: 0, maxCachedViews: 3, livePanIds: [] }),
-      isAuthorizedPanSender: () => false
+      isAuthorizedPanSender: (sender: unknown) => sender === pan?.webContents,
+      claimNonce: (sender: unknown, candidate: string) => sender === pan?.webContents && candidate === nonce,
+      resolvePanIdForSender: () => 'quark',
+      markScriptReady: () => {},
+      broadcastGmChange: () => {}
     } as unknown as RegisterIpcDeps['viewManager'],
     externalPusher: {} as RegisterIpcDeps['externalPusher'],
     gmXhrService: {} as RegisterIpcDeps['gmXhrService'],
@@ -144,8 +199,19 @@ async function run(): Promise<{ workerPid: number; driverFetchVerified: boolean 
       await checkPreview();
     }
     await mainWindow.loadFile(join(__dirname, '../renderer/index.html'));
-    const args = JSON.stringify([stage, 'http://127.0.0.1:' + port]);
-    await mainWindow.webContents.executeJavaScript('(' + exercise.toString() + ')(...' + args + ')');
+    const soak = Number(process.env.LINKSWIFT_SOAK_SECONDS ?? 0);
+    const args = JSON.stringify([stage, 'http://127.0.0.1:' + port, soak]);
+    const monitor = soak && stage === 'resume' ? setInterval(() => {
+      const metrics = app.getAppMetrics();
+      const cpu = metrics.reduce((sum, m) => sum + m.cpu.percentCPUUsage, 0);
+      const memory = metrics.reduce((sum, m) => sum + m.memory.workingSetSize, 0);
+      console.log('Soak', new Date().toISOString(), cpu.toFixed(2) + '%', Math.round(memory / 1024) + ' MiB');
+    }, 10000) : undefined;
+    try {
+      await mainWindow.webContents.executeJavaScript('(' + exercise.toString() + ')(...' + args + ')');
+    } finally {
+      clearInterval(monitor);
+    }
     assert.equal(
       downloadManager.isUsingFallback(),
       false,
@@ -157,10 +223,14 @@ async function run(): Promise<{ workerPid: number; driverFetchVerified: boolean 
       `Expected distinct utilityProcess workerPid (main pid=${process.pid}, workerPid=${String(workerPid)})`
     );
     console.log(`[desktop-qa:${stage}] mainPid=${process.pid} workerPid=${workerPid}`);
-    if (stage === 'resume') await checkLayout(mainWindow, ipc, downloadManager, configStore);
+    if (pan) {
+      await checkEnhancedDownload(pan, mainWindow, downloadManager);
+      await checkLayout(mainWindow, ipc, downloadManager, configStore);
+    }
     else assert(await mainWindow.webContents.executeJavaScript("matchMedia('(prefers-reduced-motion: reduce)').matches && getComputedStyle(document.querySelector('.bar-in')).transitionDuration === '0s'"));
   } finally {
     ipc?.dispose();
+    pan?.destroy();
     await Promise.allSettled([downloadManager.shutdown(), configStore.flush(), gmStore.flush()]);
     if (!mainWindow.isDestroyed()) {
       mainWindow.destroy();
@@ -370,6 +440,7 @@ async function checkLayout(
   const tasks = Array.from({length: 1000}, (_, index) => ({
     ...base, id: 'layout-' + index, filename: index < names.length ? names[index] : '城市印象 · 影像原始素材与项目工程归档备份 ' + index + '.zip',
     status: index < 3 ? 'downloading' as const : index === 3 ? 'paused' as const : 'completed' as const,
+    createdAt: 1, completedAt: index >= 4 ? 240001 : undefined,
     panId: (['quark','baidu','aliyun','xunlei'] as const)[index % 4],
     speedBps: [22000000,320000,16800000][index] ?? 0, totalBytes: 2048000000,
     downloadedBytes: [1200000000,850000000,1750000000,510000000][index] ?? 2048000000,

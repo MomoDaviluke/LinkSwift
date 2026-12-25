@@ -120,6 +120,26 @@ describe('isHttpUrl', () => {
 });
 
 describe('detectShareLink', () => {
+  it.each([
+    ['uc', 'https://drive.uc.cn/s/example', '提取密码：'],
+    ['quark', 'https://pan.quark.cn/s/example', '提取口令：'],
+    ['aliyun', 'https://www.alipan.com/s/example', '提取码='],
+    ['tcloud', 'https://cloud.189.cn/t/example', '访问码：'],
+    ['baidu', 'https://pan.baidu.com/s/example', '提取码：'],
+    ['mcloud', 'https://yun.139.com/shareweb/#/w/i/example', '访问密码：'],
+    ['xunlei', 'https://pan.xunlei.com/s/example', '分享口令：'],
+    ['guangya', 'https://www.guangyapan.com/s/example', '提取码：'],
+    ['pan123', 'https://www.123pan.com/s/example', '提取码：'],
+    ['lanzou', 'https://wwa.lanzoum.com/example', '密码：']
+  ])('reads a local share and its access code for %s', (panId, url, label) => {
+    expect(detectShareLink(url + ' ' + label + 'A1b2'))
+      .toEqual({ kind: 'pan', panId, url, extractCode: 'A1b2' });
+  });
+  it('does not autofill a second share’s code into the first provider', () => {
+    const url = 'https://pan.quark.cn/s/sample';
+    expect(detectShareLink(url + '\nhttps://drive.uc.cn/s/example 提取码：A1b2'))
+      .toEqual({ kind: 'pan', panId: 'quark', url });
+  });
   it('detects all 9 pan share links including domain & path variants with undefined extractCode when absent', () => {
     const shareUrls: Array<[string, PanId]> = [
       ['https://pan.baidu.com/s/1AbCdEfGhIjK', 'baidu'],

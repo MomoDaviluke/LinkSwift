@@ -648,11 +648,11 @@ export function buildInjectionBundle(
         }
 
         let taskId = null;
-        let canceled = false;
+        let detached = false;
         let settled = false;
         let unsubscribe = null;
         let unsubscribeRefresh = null;
-        let rejectFn = null;
+        let busy = false;
 
         let sourceRef;
         if (
@@ -690,18 +690,18 @@ export function buildInjectionBundle(
           }
         };
 
+        // The userscript calls abort() when its dialog closes or its file list resets.
+        // Detach the old UI without firing its success/error callbacks on a reused row.
+        const detach = () => bridge.controlDownload(taskId, 'detach').catch(() => {
+          console.warn('增强下载暂停失败，请检查下载中心');
+        });
         const abortHandle = {
           abort: function() {
-            if (canceled) return;
-            canceled = true;
+            if (settled) return;
+            detached = true;
+            settled = true;
             cleanupSubscriptions();
-            if (taskId) {
-              void bridge.cancelDownload(taskId);
-            }
-            if (!settled && rejectFn) {
-              settled = true;
-              rejectFn(new Error('Download canceled'));
-            }
+            if (taskId) void detach();
           }
         };
 
@@ -709,8 +709,34 @@ export function buildInjectionBundle(
           SL.temp.request[extra.index] = abortHandle;
         }
 
+        const renderControl = (status) => {
+          if (!/^[0-9]+$/.test(String(extra?.index)) || typeof document === 'undefined') return;
+          const button = document.querySelector('.pl-popup .item[data-index="' + extra.index + '"] .downing button[type="stop"]');
+          if (!button) return;
+          const paused = status === 'paused';
+          button.classList?.replace('danger', 'info');
+          button.textContent = paused ? '继续' : '暂停';
+          button.title = '关闭窗口将暂停，可在下载中心继续';
+          button.disabled = busy || !taskId || settled;
+          button.onclick = async (event) => {
+            event.preventDefault();
+            event.stopPropagation();
+            if (!taskId || busy || settled) return;
+            busy = true;
+            button.disabled = true;
+            try {
+              const ok = await bridge.controlDownload(taskId, paused ? 'resume' : 'pause');
+              if (!ok) button.textContent = '请查看下载中心';
+            } catch {
+              button.textContent = '操作失败，重试';
+            } finally {
+              busy = false;
+              button.disabled = settled;
+            }
+          };
+        };
+        renderControl('queued');
         const promise = new Promise((resolve, reject) => {
-          rejectFn = reject;
 
           const handleLinkRefresh = (event) => {
             if (!event || settled || !canWaitForRefresh) return;
@@ -730,14 +756,15 @@ export function buildInjectionBundle(
               ? Math.min(100, (loaded / total) * 100)
               : (snap.status === 'completed' ? 100 : 0);
 
-            if (!canceled && typeof extra?.onProgress === 'function') {
+            renderControl(snap.status);
+            if (typeof extra?.onProgress === 'function') {
               try {
                 extra.onProgress({
                   progress,
                   loaded,
                   total,
                   speed: snap.speedBps || 0,
-                  speedText: __formatBytes(snap.speedBps || 0) + '/s',
+                  speedText: snap.status === 'paused' ? '已暂停' : __formatBytes(snap.speedBps || 0) + '/s',
                   etaText: __formatEta(snap.etaSeconds)
                 });
               } catch {}
@@ -780,12 +807,8 @@ export function buildInjectionBundle(
             ...(sourceRef ? { sourceRef: sourceRef } : {})
           }).then((initialSnap) => {
             taskId = initialSnap.id;
-            if (canceled) {
-              void bridge.cancelDownload(taskId);
-              if (!settled) {
-                settled = true;
-                reject(new Error('Download canceled'));
-              }
+            if (detached) {
+              void detach();
               return;
             }
             unsubscribe = bridge.onTaskProgress(taskId, handleSnapshot);

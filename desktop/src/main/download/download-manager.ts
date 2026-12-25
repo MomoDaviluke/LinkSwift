@@ -21,6 +21,16 @@ import { destroyDownloadAgents, extractFilenameFromUrl, validateHttpUrl } from '
 import { TokenBucketRateLimiter } from './rate-limiter';
 import { getTaskMetaPath, getTaskPartPath, TaskRunner } from './task-runner';
 
+async function removeDownloadFile(path: string): Promise<void> {
+  try {
+    await unlink(path);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
+      throw new Error('无法删除本地文件，请检查文件占用或权限后重试。');
+    }
+  }
+}
+
 export type { DownloadManagerSettingsPatch } from './engine-interface';
 
 export interface DownloadManagerOptions {
@@ -461,17 +471,20 @@ export class DownloadManager implements IDownloadEngine {
         return finalSnap.status !== 'completed';
       }
 
-      await this.cleanupTempFiles(task);
       task.status = 'canceled';
       this.log?.write(task, task.status);
       task.speedBps = 0;
       task.etaSeconds = null;
       task.updatedAt = Date.now();
 
-      this.schedulePersist();
-      this.syncTelemetryTimer();
-      this.emitTelemetry();
-      this.schedule();
+      try {
+        await this.cleanupTempFiles(task);
+      } finally {
+        this.schedulePersist();
+        this.syncTelemetryTimer();
+        this.emitTelemetry();
+        this.schedule();
+      }
       return true;
     });
   }
@@ -486,17 +499,26 @@ export class DownloadManager implements IDownloadEngine {
       let latestTask = task;
       const runner = this.activeRunners.get(id);
       if (runner) {
-        latestTask = await runner.cancel(true);
+        latestTask = await runner.cancel(false);
         if (this.activeRunners.get(id) === runner) {
           this.activeRunners.delete(id);
         }
-      } else if (task.status !== 'completed') {
-        await this.cleanupTempFiles(task);
       }
 
-      // Check final status/targetPath after runner settles (covers merging -> completed race)
-      if (deleteFile && latestTask.status === 'completed' && latestTask.targetPath) {
-        await unlink(latestTask.targetPath).catch(() => undefined);
+      // Check status after the runner settles. A merge may have finished during cancellation.
+      if (latestTask.status !== 'completed') {
+        try {
+          await this.cleanupTempFiles(latestTask);
+        } catch (error) {
+          this.tasks.set(id, { ...latestTask, status: 'canceled', speedBps: 0, etaSeconds: null });
+          this.schedulePersist();
+          this.syncTelemetryTimer();
+          this.emitTelemetry();
+          this.schedule();
+          throw error;
+        }
+      } else if (deleteFile && latestTask.targetPath) {
+        await removeDownloadFile(latestTask.targetPath);
       }
 
       this.tasks.delete(id);
@@ -895,8 +917,8 @@ export class DownloadManager implements IDownloadEngine {
   private async cleanupTempFiles(task: DownloadTaskSnapshot): Promise<void> {
     const partPath = getTaskPartPath(task.saveDir, task.filename, task.id);
     const metaPath = getTaskMetaPath(task.saveDir, task.filename, task.id);
-    await unlink(partPath).catch(() => undefined);
-    await unlink(metaPath).catch(() => undefined);
+    await removeDownloadFile(partPath);
+    await removeDownloadFile(metaPath);
   }
 
   private listForDisk(): DownloadTaskSnapshot[] {

@@ -177,7 +177,7 @@ const FORBIDDEN_SCHEME_INLINE_RE =
 const EXTRACT_CODE_RE = /^[A-Za-z0-9]{4,8}$/;
 
 const TEXT_CODE_PATTERNS: readonly RegExp[] = [
-  /(?:提取码|访问码|密码)[:：\s]*([A-Za-z0-9]{4,8})(?![A-Za-z0-9])/i,
+  /(?:提取码|访问码|密码|提取口令|分享口令)[:：=\s]*([A-Za-z0-9]{4,8})(?![A-Za-z0-9])/i,
   /(?<![A-Za-z0-9])pwd[:：=\s]+([A-Za-z0-9]{4,8})(?![A-Za-z0-9])/i
 ];
 
@@ -349,7 +349,9 @@ export function detectShareLink(rawInput: string): DetectedLink | null {
     PANS.find((candidate) => candidate.shareUrlPatterns.some((re) => re.test(url)));
 
   if (pan) {
-    const restText = `${trimmed.slice(0, match.index)} ${trimmed.slice(match.index + match[0].length)}`;
+    const tail = trimmed.slice(match.index + match[0].length);
+    const nextUrl = tail.search(URL_EXTRACT_RE);
+    const restText = `${trimmed.slice(0, match.index)} ${nextUrl < 0 ? tail : tail.slice(0, nextUrl)}`;
     const extractCode = extractCodeFromUrl(url) ?? extractCodeFromText(restText);
     return extractCode
       ? { kind: 'pan', panId: pan.id, url, extractCode }

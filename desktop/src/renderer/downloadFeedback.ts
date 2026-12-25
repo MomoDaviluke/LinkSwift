@@ -42,8 +42,8 @@ export function detectServerSpeedCap(
   if (perStreamKbps === null) return null;
   return {
     perStreamKbps,
-    label: `源站单流限速 ~${perStreamKbps} KB/s`,
-    hint: '夸克服务端按单连接限速（非会员或分享直链常见）；若为会员建议先转存个人盘再下，或将默认线程调至 64 提升并发叠加。'
+    label: `疑似单流限速（sp=${perStreamKbps}）`,
+    hint: '夸克链接带有 sp 参数，可能限制单连接速度。实际速度请参考传输中的连接数和单连接均速。'
   };
 }
 

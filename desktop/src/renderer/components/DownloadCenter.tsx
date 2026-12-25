@@ -1,7 +1,7 @@
 import { SpeedTrend } from './SpeedTrend';
 import { memo, useCallback, useDeferredValue, useEffect, useMemo, useRef, useState } from 'react';
 import {
-  Check, ChevronDown, FileArchive, FileAudio, FileCode, FileImage, FileText, FileVideo,
+  ChevronDown, FileArchive, FileAudio, FileCode, FileImage, FileText, FileVideo,
   List, Rows3, Search, ArrowDownToLine,
   Copy,
   Download,
@@ -66,7 +66,7 @@ export interface DownloadCenterProps {
 }
 
 type FilterKey = 'all' | 'active' | 'paused' | 'completed' | 'issue';
-type MenuKind = 'push' | 'copy' | 'delete';
+type MenuKind = 'push' | 'copy';
 
 const EXTERNAL_TARGETS: ReadonlyArray<{ target: ExternalPushTarget; label: string }> = [
   { target: 'aria2', label: 'Aria2' },
@@ -203,8 +203,8 @@ export function DownloadCenter({
     return { all: matches.length, active, paused, completed, issue };
   }, [matches]);
 
-  const hasCompleted = useMemo(
-    () => (deferredQuery.trim() === '' ? counts.completed > 0 : tasks.some((t) => t.status === 'completed')),
+  const completedCount = useMemo(
+    () => deferredQuery.trim() === '' ? counts.completed : tasks.reduce((n, t) => n + Number(t.status === 'completed'), 0),
     [deferredQuery, counts.completed, tasks]
   );
 
@@ -497,7 +497,7 @@ export function DownloadCenter({
       ) : (
         <div className="task-list" data-total-count={filteredTasks.length}>
           <div className="task-grid task-head">
-            <span>文件 / 来源</span><span>进度</span><span>速度</span><span>剩余时间</span><span>操作</span>
+            <span>文件 / 来源</span><span>进度</span><span>速度</span><span>剩余 / 耗时</span><span>操作</span>
           </div>
           {topSpacerPx > 0 && <div style={{ height: topSpacerPx }} aria-hidden="true" />}
           {visibleTasks.map(task => (
@@ -519,8 +519,10 @@ export function DownloadCenter({
           <button
             type="button"
             className="btn-soft"
-            disabled={!hasCompleted}
-            onClick={onClearCompleted}
+            disabled={!completedCount}
+            onClick={() => {
+              if (window.confirm(`清空全部 ${completedCount} 条已完成记录？本地文件将保留，清空后无法恢复记录。`)) onClearCompleted();
+            }}
           >
             <Trash2 size={13} />
             <span>清空全部已完成记录</span>
@@ -532,6 +534,11 @@ export function DownloadCenter({
 
 const VIRTUAL_THRESHOLD = 60;
 const VIRTUAL_OVERSCAN = 8;
+
+function displayTime(seconds: number | null) {
+  if (seconds != null && seconds >= 0 && seconds < 1) return '不足1秒';
+  return formatEta(seconds).replace('h ', '时').replace('m ', '分').replace('m', '分').replace('s', '秒');
+}
 
 type TaskRowProps = Pick<DownloadCenterProps, 'onPause' | 'onResume' | 'onRetry' | 'onRemove' |
   'onUpdateUrl' | 'onCopyCommand' | 'onPushExternal' | 'onOpenPath' | 'onShowInFolder'> & {
@@ -576,7 +583,7 @@ const TaskRow = memo(function TaskRow({
     task.status === 'completed'
       ? 100
       : task.totalBytes > 0
-        ? clamp((task.downloadedBytes / task.totalBytes) * 100, 0, 100)
+        ? clamp((task.downloadedBytes / task.totalBytes) * 100, 0, 99.9)
         : 0;
   const pctText =
     task.totalBytes > 0 || task.status === 'completed' ? `${pct.toFixed(1)}%` : '--';
@@ -586,7 +593,12 @@ const TaskRow = memo(function TaskRow({
     (task.totalBytes > 0 ? ' / ' + formatBytes(task.totalBytes) : '');
   const ext = task.filename.lastIndexOf('.');
   const isSplitName = ext > 0 && task.filename.length - ext <= 10;
-  const eta = task.status === 'downloading' ? formatEta(task.etaSeconds).replace('h ', '时').replace('m ', '分').replace('m','分').replace('s','秒') : '—';
+  const elapsed = task.status === 'completed' && task.completedAt && task.completedAt > task.createdAt
+    ? (task.completedAt - task.createdAt) / 1000 : 0;
+  const eta = task.status === 'downloading' ? displayTime(task.etaSeconds) : elapsed ? displayTime(elapsed) : '—';
+  const speed = task.status === 'downloading' ? formatSpeed(task.speedBps)
+    : elapsed ? '均速 ' + formatSpeed(task.downloadedBytes / elapsed) : '—';
+  const summary = elapsed ? '全程均速和耗时包含排队、暂停与重试时间' : undefined;
   const gigabit = expanded ? formatGigabitDiagnostics(task) : null;
   const serverCap = expanded ? detectServerSpeedCap(task) : null;
   const FileIcon = getFileIcon(task.filename);
@@ -607,15 +619,15 @@ const TaskRow = memo(function TaskRow({
         <div className="task-progress" title={size}>
           <div className="progress-caption"><span>{size}</span><strong className="task-pct">{pctText}</strong></div>
           <div className="bar-bg" role="progressbar" aria-label="下载进度"
-            aria-valuenow={pctText === '--' ? undefined : Math.round(pct)}>
+            aria-valuenow={pctText === '--' ? undefined : Number(pct.toFixed(1))}>
             <div className="bar-in" style={{transform: 'scaleX(' + pct / 100 + ')'}}/>
           </div>
         </div>
-        <div className="task-speed">
-          {task.status === 'downloading' ? formatSpeed(task.speedBps) : '—'}
-          {task.status === 'downloading' && <small>{eta}</small>}
+        <div className="task-speed" title={summary}>
+          {speed}
+          {eta !== '—' && <small>{elapsed ? '耗时 ' : ''}{eta}</small>}
         </div>
-        <span className="task-eta">{eta}</span>
+        <span className="task-eta" title={summary}>{eta}</span>
         <div className="task-quick">
           {(task.status === 'downloading' ||
             task.status === 'probing' ||
@@ -661,6 +673,20 @@ const TaskRow = memo(function TaskRow({
               打开文件
             </button>
           )}
+          <button
+            type="button"
+            className="btn-xs danger"
+            title={task.status === 'completed' ? '仅移除记录，保留本地文件' : '停止下载并清理临时文件'}
+            onClick={() => {
+              const message = task.status === 'completed'
+                ? '移除「' + task.filename + '」的下载记录？本地文件将保留。'
+                : '删除下载任务「' + task.filename + '」？将清理临时文件，已下载的进度无法恢复。';
+              if (window.confirm(message)) onRemove(task.id, false);
+            }}
+          >
+            <Trash2 size={12} />
+            删除
+          </button>
           <button className="details-toggle" aria-label={expanded ? '收起详情' : '展开详情'}
             title="任务详情和更多操作" aria-expanded={expanded} onClick={() => toggle(task.id)}>
             <ChevronDown size={16}/>
@@ -710,8 +736,13 @@ const TaskRow = memo(function TaskRow({
             <span>入口　{task.source === 'script' ? '脚本增强下载' : task.source === 'browser' ? '浏览器接管' : task.source === 'direct' ? '直链' : '未记录'}</span>
             <span>线程上限　{task.threads}</span>
             <span>{task.supportsRange ? '支持分片' : task.status === 'downloading' || task.status === 'completed' ? '单流模式' : '分片待确认'}</span>
-            <span>响应流　{task.liveStreams ?? '—'}</span>
-            <span title="上一采样周期内有数据传输的响应流">有数据传输　{task.transferCount ?? '暂无采样'}</span>
+            <span>当前连接　{task.liveStreams ?? '—'}</span>
+            <span title="上一采样周期内有数据传输的连接数">传输中　{task.transferCount ?? '暂无采样'}</span>
+            {task.status === 'downloading' && (
+              <span title="当前总速度除以上一采样周期内有数据传输的连接数">
+                单连接均速　{task.transferCount ? '约 ' + formatSpeed(task.speedBps / task.transferCount) : '暂无采样'}
+              </span>
+            )}
             <span>本次重试　{task.retryCount ?? '—'}</span>
             <span>目标并发　{gigabit!.targetThreads}</span>
             <span>边缘节点　{gigabit!.endpointCount}</span>
@@ -848,43 +879,14 @@ const TaskRow = memo(function TaskRow({
               )}
             </div>
 
-            {/* Delete Menu */}
-            <div className="dropdown-wrap">
-              <button
-                type="button"
-                className="btn-xs danger"
-                onClick={() => toggleMenu('delete')}
-              >
-                <Trash2 size={11.5} />
-                删除
+            {task.status === 'completed' && (
+              <button type="button" className="btn-xs danger" onClick={() => {
+                if (window.confirm('确定移除任务并删除本地文件「' + task.filename + '」？')) onRemove(task.id, true);
+              }}>
+                <Trash2 size={12} />
+                删除记录并删文件
               </button>
-              {openMenu === 'delete' && (
-                <div className="dropdown-menu" onClick={(e) => e.stopPropagation()}>
-                  <button
-                    type="button"
-                    className="dropdown-item"
-                    onClick={() => {
-                      setOpenMenu(null);
-                      onRemove(task.id, false);
-                    }}
-                  >
-                    <span>仅移除任务记录</span>
-                    <Check size={12} />
-                  </button>
-                  <button
-                    type="button"
-                    className="dropdown-item danger"
-                    onClick={() => {
-                      setOpenMenu(null);
-                      if (window.confirm('确定移除任务并删除本地文件「' + task.filename + '」？')) onRemove(task.id, true);
-                    }}
-                  >
-                    <span>删除记录并删文件</span>
-                    <Trash2 size={12} />
-                  </button>
-                </div>
-              )}
-            </div>
+            )}
           </div>
         </div>
         </section>

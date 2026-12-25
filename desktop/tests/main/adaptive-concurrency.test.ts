@@ -2,6 +2,73 @@ import { describe, expect, it } from 'vitest';
 import { AdaptiveConcurrencyController } from '../../src/main/download/adaptive-concurrency';
 
 describe('AdaptiveConcurrencyController', () => {
+  function plateau() {
+    let now = 0;
+    const c = new AdaptiveConcurrencyController({ enabled: true, maxThreads: 48, now: () => now });
+    const sample = (ms: number, speed = 2_350_000, flags = {}) => {
+      now = ms;
+      return c.onSample(speed, { activeWorkers: c.getTargetThreads(), hasPendingWork: true, speedLimited: false, ...flags });
+    };
+    expect(sample(0, 2_477_166)).toBe(16);
+    expect(sample(2000, 2_148_942)).toBe(16);
+    expect(sample(4000, 2_345_069)).toBe(16);
+    return { c, sample };
+  }
+
+  it('rechecks a long 16-stream plateau and keeps growing when the trial pays off', () => {
+    const { sample } = plateau();
+    for (let t = 6000; t < 24000; t += 2000) expect(sample(t)).toBe(16);
+    expect(sample(24000)).toBe(20);
+    expect(sample(26000, 2_800_000)).toBe(20);
+    expect(sample(28000, 2_900_000)).toBe(24);
+  });
+
+  it('rolls back an unproductive trial and waits longer before trying again', () => {
+    const { sample } = plateau();
+    expect(sample(24000)).toBe(20);
+    expect(sample(26000)).toBe(20);
+    expect(sample(28000)).toBe(16);
+    expect(sample(48000)).toBe(16);
+    expect(sample(88000)).toBe(20);
+  });
+
+  it('does not promote a trial on a single burst', () => {
+    const { sample } = plateau();
+    expect(sample(24000)).toBe(20);
+    expect(sample(26000, 6_000_000)).toBe(20);
+    expect(sample(28000)).toBe(16);
+  });
+
+  it.each(['throttle', 'reset_storm'] as const)('discards trial state on %s and honors cooldown', type => {
+    const { sample, c } = plateau();
+    expect(sample(24000)).toBe(20);
+    expect(c.onSignal({ type })).toBe(12);
+    expect(sample(36000, 8_000_000)).toBe(12);
+    expect(sample(40000, 0, { hasRecentProgress: false })).toBe(12);
+    expect(sample(42000)).toBe(16);
+  });
+
+  it('also probes when gain stays between the hold and ramp thresholds', () => {
+    let now = 0;
+    const c = new AdaptiveConcurrencyController({ enabled: true, maxThreads: 48, now: () => now });
+    for (; now <= 30000; now += 2000) {
+      c.onSample(now ? 1_060_000 : 1_000_000, { activeWorkers: 16, hasPendingWork: true, speedLimited: false });
+      if (c.getTargetThreads() > 16) break;
+    }
+    expect(c.getTargetThreads()).toBe(20);
+  });
+
+  it('responds to sustained changes, ignoring isolated spikes and idle or limited samples', () => {
+    const { sample } = plateau();
+    expect(sample(6000, 6_000_000)).toBe(16);
+    expect(sample(8000)).toBe(16);
+    expect(sample(10000, 4_000_000)).toBe(16);
+    expect(sample(12000, 4_000_000)).toBe(20);
+    expect(sample(14000, 4_000_000, { speedLimited: true })).toBe(16);
+    expect(sample(90000, 0)).toBe(16);
+    expect(sample(92000, 4_000_000, { hasRecentProgress: false })).toBe(16);
+    expect(sample(94000, 4_000_000, { hasPendingWork: false })).toBe(16);
+  });
   it.each(['throttle', 'reset_storm'] as const)('can reach 9 from a 32 thread cap after %s', type => {
     const controller = new AdaptiveConcurrencyController({ enabled: true, maxThreads: 32 });
     expect(controller.getTargetThreads()).toBe(12);

@@ -4,57 +4,43 @@
 
 # LinkSwift Desktop
 
-**原生统一 10 大网盘 + WebDAV/AList 高速桌面下载工作台**
+**在 Windows 上管理 10 个网盘和 WebDAV 下载，随时暂停、继续，查看每个任务的速度和进度。**
 
-[![Latest Release](https://img.shields.io/github/v/release/MomoDaviluke/LinkSwift?label=Download&logo=github&style=for-the-badge&color=16a34a)](https://github.com/MomoDaviluke/LinkSwift/releases/latest)
-[![Stars](https://img.shields.io/github/stars/MomoDaviluke/LinkSwift?label=Stars&logo=github&style=for-the-badge&color=f59e0b)](https://github.com/MomoDaviluke/LinkSwift/stargazers)
-[![Forks](https://img.shields.io/github/forks/MomoDaviluke/LinkSwift?label=Forks&logo=github&style=for-the-badge&color=64748b)](https://github.com/MomoDaviluke/LinkSwift/network/members)
-[![License](https://img.shields.io/github/license/MomoDaviluke/LinkSwift?label=License&style=for-the-badge&color=2563eb)](./LICENSE)
-<br/>
-![Electron](https://img.shields.io/badge/Electron-34-47848F?style=for-the-badge&logo=electron&logoColor=white)
-![React](https://img.shields.io/badge/React-18-149ECA?style=for-the-badge&logo=react&logoColor=white)
-![TypeScript](https://img.shields.io/badge/TypeScript-5.7-3178C6?style=for-the-badge&logo=typescript&logoColor=white)
-![Tests](https://img.shields.io/badge/Vitest-653%20Passed-16a34a?style=for-the-badge&logo=vitest&logoColor=white)
-![Platform](https://img.shields.io/badge/Windows-x64%20Portable-0ea5e9?style=for-the-badge&logo=windows&logoColor=white)
+[**下载 LinkSwift.exe**](https://github.com/MomoDaviluke/LinkSwift/releases/latest/download/LinkSwift.exe) · [更新记录](https://github.com/MomoDaviluke/LinkSwift/releases/latest) · [SHA-256 校验文件](https://github.com/MomoDaviluke/LinkSwift/releases/latest/download/SHA256SUMS.txt)
 
-> 基于开源项目 [hmjz100/LinkSwift](https://github.com/hmjz100/LinkSwift) 深度二次开发的原生桌面端分支，完整保留原版用户脚本并构建了独立的高性能 **LinkSwift Desktop v2.0** 桌面客户端。
+Windows 10 / 11 x64　·　免安装　·　个人维护分支
 
 </div>
 
----
+![LinkSwift 下载中心，展示传输速度、文件进度和任务操作](docs/images/download-center.png)
 
-> [!IMPORTANT]
-> **合规与技术中立声明**
-> 本项目仅通过各网盘服务商的公开/官方接口获取文件下载地址，**不承诺也不实现任何服务端非会员限速绕过或破解**。实际下载速度取决于各网盘服务商策略、账号权益与用户网络环境；内置引擎专注于高吞吐本地并发承载、稳态续传、防断流与低资源占用体验。
+*图中为离线测试任务，速度和文件名均为示例。*
 
----
+## 开始使用
 
-## 下载使用（Windows 免安装便携版）
+1. 从本仓库的 [发布页](https://github.com/MomoDaviluke/LinkSwift/releases/latest) 下载 `LinkSwift.exe`，双击启动。更新时先从系统托盘退出旧版，替换程序即可。
+2. 选择网盘并登录，或按 `Ctrl + K` 粘贴分享链接或 HTTP 直链。使用 WebDAV 时，可以连接 NAS 或 OpenList（AList）。
+3. 在下载中心查看任务。点击文件名展开详情，可查看实际连接数、目标并发、估算的单连接均速和重试次数。
 
-前往 [GitHub Releases](https://github.com/MomoDaviluke/LinkSwift/releases/latest) 直接下载最新免安装程序，双击即可运行（无需安装浏览器插件）：
+当前便携版为 **2.0.0 修订版 2**，未做代码签名。可在下载目录用 PowerShell 执行 `Get-FileHash .\LinkSwift.exe -Algorithm SHA256`，与发布页的校验文件比对。
 
-- **Windows x64 便携版**：[`LinkSwift-Desktop-2.0.0-portable.exe`](https://github.com/MomoDaviluke/LinkSwift/releases/latest/download/LinkSwift-Desktop-2.0.0-portable.exe)
-- **校验文件**：[`SHA256SUMS.txt`](https://github.com/MomoDaviluke/LinkSwift/releases/latest/download/SHA256SUMS.txt)
+## 本次更新
 
----
+| 操作 | 结果 |
+| --- | --- |
+| 暂停后继续 | 源站支持分段请求且文件未变时，从已有进度续传。 |
+| 关闭网页“增强下载”弹窗 | 桌面端自动接管的任务会暂停。到「下载中心 → 已暂停」点「继续」即可。 |
+| 删除未完成任务 | 确认后停止下载，清理临时文件。只想稍后继续时请点「暂停」。 |
+| 移除已完成任务 | 默认保留本地文件。要连同文件删除，需展开详情并单独确认。 |
+| 查看已完成任务 | 显示全程均速和总耗时，含排队、暂停和重试。 |
 
-## 核心特性
+- **自适应并发**　速度稳定后定期试加连接，收益不足时回退。遇到请求过多、连接重置等情况会降低并发。
+- **夸克与 UC**　隔离网盘登录状态，修复过早结束授权的问题。夸克链接中的 `sp` 参数只作为限速提示。
+- **断点与续链**　支持 HTTP Range 分片、多镜像及动态分配。支持自动续链的原生任务遇到 403 或 410 时会尝试获取新链接。
+- **专注模式**　可从顶栏、托盘或设置页限制下载带宽。关闭后恢复原有限速。
+- **配置迁移**　支持导出配置和资源台账。密码、登录凭据及本机下载路径不随备份迁移。
 
-- **全 10 盘 + WebDAV / AList 原生文件台（0 `WebContentsView`）**
-  - 统一 `PanDriver` 插件架构覆盖 **百度、夸克、UC、阿里、123、天翼、移动、迅雷、光鸭、蓝奏云** 全部 10 大网盘，以及通用 **WebDAV / OpenList(AList) / NAS**（最多 16 个挂载点）。
-  - 告别浏览器壳子与页面广告弹窗；顶栏保留一键「网页兼容」逃生开关，遇到验证码或特殊网页操作随时切换，并支持闲置/托盘自动休眠释放内存。
-- **独立 `utilityProcess` 千兆级多线程下载引擎**
-  - 独立子进程隔离下载 I/O，支持 HTTP Range 分片并发（自适应并发最高 64 线程）、动态 Work Stealing、多镜像聚合、断点续传、SHA-256 完整性校验与按网盘自动分类归档。
-- **全盘 403/410 自动续链**
-  - 通过 `LinkRefreshCoordinator` + `BaiduLinkRefreshProvider` + 通用 `DriverLinkRefreshProvider` 覆盖全部 9 个目录型云盘；直链过期自动重新取链并无缝续传，同时严格替换请求头与清理过期镜像，防止 `Cookie`/`Authorization` 跨 CDN 泄露。
-- **专注 / 游戏模式一键限速**
-  - 顶栏、系统托盘与设置页三端实时同步；一键切换专注限速（默认 `2 MiB/s`，支持预设与自定义）避免下载抢占游戏延迟或会议带宽，关闭后精准恢复原有常规限速。
-- **无密配置与跨盘台账迁移**
-  - 支持将常规配置、自定义站点、WebDAV 挂载列表与跨盘资源台账导出为版本化 JSON 备份，**严格剥离所有密码、Token、Aria2 Secret、Cookie 与本机路径**；导入时有界读取（`<= 4 MiB`），完整保留本机加密密码与有效下载目录，便携版换机无痛迁移。
-- **零摩擦聚合工作台 & 外部下载器推送**
-  - 轻量「聚合工作台」零网页冷启动、克制型全局剪贴板链接识别、分享页提取码自动填充、跨盘资源台账管理，支持一键推送至 **Aria2 / BitComet / AB Download Manager / IDM**，提供 2A 温润白瓷 / 曜石暗黑双主题。
-
----
+> 本仓库是 [hmjz100/LinkSwift](https://github.com/hmjz100/LinkSwift) 的个人维护分支。请仅下载有权访问的文件。实际速度受源站、账号权益、网络和磁盘影响，客户端不绕过服务端限速。
 
 ## 网盘原生能力矩阵
 
@@ -122,7 +108,7 @@ flowchart LR
 ```bash
 # 1. 进入桌面端目录并安装依赖
 cd desktop
-npm install
+npm ci
 
 # 2. 启动本地开发模式
 npm run dev
@@ -146,7 +132,7 @@ LinkSwift/
 │   ├── src/preload/             # 沙箱 Preload 桥接（shell-preload / pan-preload）
 │   ├── src/renderer/            # React 18 原生工作台界面（2A 温润白瓷 / 曜石暗黑）
 │   ├── src/shared/              # 跨进程共享类型、网盘元数据与加速策略
-│   └── tests/                   # 55 个测试文件（653 条 Vitest 单测）+ Electron 离线验收
+│   └── tests/                   # 56 个测试文件（699 条 Vitest 用例）+ Electron 离线验收
 ├── docs/superpowers/            # 设计规格、实施计划与阶段交接文档
 └── （改）网盘直链下载助手.user.js  # 原版浏览器用户脚本（同时作为兼容模式内置脚本源）
 ```

@@ -21,9 +21,12 @@ function sample(seed) {
   return { data, digest: hash(data) };
 }
 const samples = new Map([
-  ['resume.bin', sample(71)], ['expiring.bin', sample(83)], ['retry.bin', sample(97)]
+  ['resume.bin', sample(71)], ['expiring.bin', sample(83)], ['retry.bin', sample(97)],
+  ['discard.bin', sample(101)], ['keep.bin', sample(103)], ['script.bin', sample(107)]
 ]);
 const requests = [];
+const soakSeconds = Number(process.env.LINKSWIFT_SOAK_SECONDS ?? 0);
+assert(Number.isInteger(soakSeconds) && soakSeconds >= 0 && soakSeconds <= 86400);
 const driverFetchRequests = [];
 let stage = 'pause';
 let retryFailed = false;
@@ -97,7 +100,8 @@ const fixture = createServer((req, res) => {
     status = 404;
     retryFailed = true;
   }
-  requests.push({ file, stage, start, end, status });
+  requests.push({ file, stage, start, end, status,
+    afterClose: file === 'script.bin' && existsSync(join(root, 'script-offsets.json')) });
   if (status !== 206) {
     res.writeHead(status).end();
     return;
@@ -111,7 +115,17 @@ const fixture = createServer((req, res) => {
   // Hold the socket after exactly 256 KiB per segment until the UI pauses it.
   // Unlike a sleep this cannot finish before a slow renderer gets scheduled.
   if (stage === 'pause' && end > 0) res.write(source.subarray(start, start + checkpoint));
-  else res.end(source.subarray(start, end + 1));
+  else if ((file === 'script.bin' || (soakSeconds && file === 'keep.bin')) && end > start) {
+    let offset = start;
+    const step = file === 'script.bin' ? 128 * 1024 : Math.ceil(source.length / (2 * soakSeconds));
+    const timer = setInterval(() => {
+      const next = Math.min(end + 1, offset + step);
+      res.write(source.subarray(offset, next));
+      offset = next;
+      if (offset > end) res.end();
+    }, 1000);
+    res.once('close', () => clearInterval(timer));
+  } else res.end(source.subarray(start, end + 1));
 });
 
 const temp = await realpath(tmpdir());
@@ -127,7 +141,7 @@ async function launch() {
     delete env[key];
   }
   const child = spawn(electron, [join(outDir, 'main/index.js'), '--user-data-dir=' + profile], {
-    env, windowsHide: true, stdio: 'inherit', timeout: 60_000
+    env, windowsHide: true, stdio: 'inherit', timeout: 60_000 + soakSeconds * 2000
   });
   const [code, signal] = await once(child, 'close');
   const path = join(root, stage + '.json');
@@ -177,7 +191,7 @@ try {
   const finished = await launch();
   console.log('Preview [width,height,standard,compact]', await json(join(root, 'sizes.json')));
   console.log('Production', await json(join(root, 'layout.json')));
-  assert.equal(finished.length, 3);
+  assert.equal(finished.length, 4);
   const log = await readFile(join(profile, 'logs', 'download.jsonl'), 'utf8');
   assert.doesNotMatch(log, /127\.0\.0\.1|\.bin|https?:\/\//i);
   const events = log.trim().split('\n').map(line => JSON.parse(line));
@@ -185,7 +199,8 @@ try {
   assert(events.some(row => row.event === 'error' && row.http === 404));
   for (const task of finished) {
     const history = events.filter(row => row.id === task.id);
-    assert(history.some(row => row.event === 'queued' && row.source === 'direct'));
+    const source = task.filename === 'script.bin' ? 'script' : 'direct';
+    assert(history.some(row => row.event === 'queued' && row.source === source));
     assert.equal(history.at(-1)?.event, 'completed');
   }
   console.log('PASS: download diagnostics survived restart and retained HTTP failure codes.');
@@ -218,6 +233,18 @@ try {
   }
   assert(requests.some(r => r.status === 410));
   assert(requests.some(r => r.status === 404));
+  const segments = await json(join(root, 'script-offsets.json'));
+  const offsets = requests.filter(r => r.afterClose && r.end > 0);
+  assert(offsets.length > 0);
+  for (const { start, end, downloaded } of segments) {
+    if (start + downloaded <= end) {
+      assert(offsets.some(r => r.start === start + downloaded && r.end === end));
+    }
+  }
+  for (const r of offsets) {
+    assert(segments.some(s => r.start >= s.start + s.downloaded && r.end <= s.end));
+  }
+  console.log('PASS: enhanced download resumed from saved offsets', offsets.map(r => r.start));
   for (const task of finished) {
     assert.equal(task.status, 'completed');
     const { data, digest } = samples.get(task.filename);
@@ -225,7 +252,9 @@ try {
     assert.equal(hash(await readFile(join(downloads, task.filename))), digest);
     console.log(task.filename + ': SHA-256 ' + digest);
   }
-  assert.deepEqual((await readdir(downloads)).sort(), ['expiring.bin', 'resume.bin', 'retry.bin']);
+  assert.equal(hash(await readFile(join(downloads, 'keep.bin'))), samples.get('keep.bin').digest);
+  assert.deepEqual((await readdir(downloads)).sort(), ['expiring.bin', 'keep.bin', 'resume.bin', 'retry.bin', 'script.bin']);
+  console.log('PASS: quick removal discarded partials and preserved completed files.');
   assert.deepEqual(driverFetchRequests, [
     {
       path: '/driver-fetch-cookie-check',

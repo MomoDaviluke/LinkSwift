@@ -1068,12 +1068,12 @@ export function useAppStore() {
       const api = window.linkswift;
       if (!api) return;
       try {
-        await api.download.remove(id, deleteFile);
+        const removed = await api.download.remove(id, deleteFile);
         hasRealtimeTelemetryRef.current = true;
         setTasks((prev) => prev.filter((item) => item.id !== id));
         showToast({
           level: 'info',
-          text: deleteFile ? '已删除任务及本地文件' : '已移除下载记录'
+          text: !removed ? '任务已不存在' : deleteFile ? '已删除任务及本地文件' : '已移除下载任务'
         });
         await refreshDownloads();
       } catch (err) {

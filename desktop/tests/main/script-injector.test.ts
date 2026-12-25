@@ -191,7 +191,8 @@ describe('script-injector', () => {
       // Desktop bridge takeover contract
       expect(bundle).toContain('getAutoInterceptSync');
       expect(bundle).toContain('enqueueDownload');
-      expect(bundle).toContain('cancelDownload');
+      expect(bundle).toContain('controlDownload');
+      expect(bundle).not.toContain('bridge.cancelDownload');
       expect(bundle).toContain('SL.base.download');
       expect(bundle).toContain('SL.temp.request');
       expect(bundle).toContain('response: null');
