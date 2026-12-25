@@ -1,20 +1,16 @@
 import { AtomicJsonWriter, readJsonSafe } from './atomic-json';
-import type { SecretCipher } from './webdav-store';
+import {
+  SECRET_PLAIN_PREFIX,
+  SecretCodec,
+  createFallbackCipher,
+  isEncodedSecret,
+  type SecretCipher
+} from './secret-codec';
 
 const MAX_PAN_ID_LENGTH = 32;
 const MAX_RECORD_BYTES = 16 * 1024;
 const CONTROL_CHARS_RE = /[\x00-\x1f\x7f]/;
-const ENC_PREFIX = 'enc:';
-const PLAIN_PREFIX = 'plain:';
 const RESERVED_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
-
-function createFallbackCipher(): SecretCipher {
-  return {
-    isEncryptionAvailable: () => false,
-    encrypt: (plain: string) => Buffer.from(plain, 'utf8').toString('base64'),
-    decrypt: (cipherText: string) => Buffer.from(cipherText, 'base64').toString('utf8')
-  };
-}
 
 function isPlainRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
@@ -42,41 +38,14 @@ function tryNormalizePanId(raw: unknown): string | null {
   }
 }
 
-function encodeSecret(plain: string, cipher: SecretCipher): string {
-  if (cipher.isEncryptionAvailable()) {
-    return `${ENC_PREFIX}${cipher.encrypt(plain)}`;
-  }
-  return `${PLAIN_PREFIX}${Buffer.from(plain, 'utf8').toString('base64')}`;
-}
-
-function decodeSecret(stored: string, cipher: SecretCipher): string | null {
-  if (!stored) return null;
-  if (stored.startsWith(ENC_PREFIX)) {
-    if (!cipher.isEncryptionAvailable()) return null;
-    try {
-      return cipher.decrypt(stored.slice(ENC_PREFIX.length));
-    } catch {
-      return null;
-    }
-  }
-  if (stored.startsWith(PLAIN_PREFIX)) {
-    try {
-      return Buffer.from(stored.slice(PLAIN_PREFIX.length), 'base64').toString('utf8');
-    } catch {
-      return null;
-    }
-  }
-  return null;
-}
-
 export class DriverAuthStore {
   private readonly writer: AtomicJsonWriter;
-  private readonly cipher: SecretCipher;
+  private readonly codec: SecretCodec;
   private readonly records = new Map<string, string>();
 
   constructor(filePath: string, cipher?: SecretCipher) {
     this.writer = new AtomicJsonWriter(filePath);
-    this.cipher = cipher ?? createFallbackCipher();
+    this.codec = new SecretCodec(cipher ?? createFallbackCipher(), 'driver-auth.json');
     this.loadPersisted(filePath);
   }
 
@@ -85,7 +54,7 @@ export class DriverAuthStore {
     if (!key) return null;
     const stored = this.records.get(key);
     if (!stored) return null;
-    const decoded = decodeSecret(stored, this.cipher);
+    const decoded = this.codec.decode(stored);
     if (decoded === null) return null;
     try {
       const parsed: unknown = JSON.parse(decoded);
@@ -112,7 +81,7 @@ export class DriverAuthStore {
     if (Buffer.byteLength(serialized, 'utf8') > MAX_RECORD_BYTES) {
       throw new Error(`认证凭据记录大小不能超过 ${MAX_RECORD_BYTES} 字节`);
     }
-    this.records.set(key, encodeSecret(serialized, this.cipher));
+    this.records.set(key, this.codec.encode(serialized));
     await this.writer.scheduleWrite(() => this.snapshot());
   }
 
@@ -139,12 +108,27 @@ export class DriverAuthStore {
   private loadPersisted(filePath: string): void {
     const raw = readJsonSafe<unknown>(filePath, {});
     if (!isPlainRecord(raw)) return;
+    let needsMigration = false;
     for (const [rawKey, rawVal] of Object.entries(raw)) {
       const key = tryNormalizePanId(rawKey);
       if (!key) continue;
       if (typeof rawVal !== 'string') continue;
-      if (!rawVal.startsWith(ENC_PREFIX) && !rawVal.startsWith(PLAIN_PREFIX)) continue;
-      this.records.set(key, rawVal);
+      if (!isEncodedSecret(rawVal)) continue;
+      let stored = rawVal;
+      if (rawVal.startsWith(SECRET_PLAIN_PREFIX) && this.codec.isEncryptionAvailable()) {
+        const decoded = this.codec.decode(rawVal);
+        if (decoded !== null) {
+          const upgraded = this.codec.encode(decoded);
+          if (upgraded !== rawVal) {
+            stored = upgraded;
+            needsMigration = true;
+          }
+        }
+      }
+      this.records.set(key, stored);
+    }
+    if (needsMigration) {
+      void this.writer.scheduleWrite(() => this.snapshot()).catch(() => undefined);
     }
   }
 }

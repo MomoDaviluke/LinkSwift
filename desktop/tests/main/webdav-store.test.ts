@@ -1,7 +1,7 @@
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   MAX_WEBDAV_MOUNTS,
   normalizeWebDavBaseUrl,
@@ -9,6 +9,7 @@ import {
   WebDavMountStore,
   type SecretCipher
 } from '../../src/main/store/webdav-store';
+import { resetSecretFallbackWarnings } from '../../src/main/store/secret-codec';
 
 const tempDirs: string[] = [];
 
@@ -109,6 +110,40 @@ describe('WebDavMountStore', () => {
 
     const reloaded = new WebDavMountStore(file);
     expect(reloaded.getCredentials(created.id)?.password).toBe('fallback-password');
+  });
+
+  it('warns once with a de-identified message when encryption is unavailable', async () => {
+    resetSecretFallbackWarnings();
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    try {
+      const dir = makeTempDir();
+      const file = join(dir, 'webdav-mounts.json');
+      const store = new WebDavMountStore(file, makeFakeCipher(false));
+      const first = await store.upsert({
+        name: 'NAS One',
+        baseUrl: 'https://nas1.example.com/dav',
+        username: 'alice',
+        password: 'webdav-fallback-secret-one'
+      });
+      const second = await store.upsert({
+        name: 'NAS Two',
+        baseUrl: 'https://nas2.example.com/dav',
+        username: 'bob',
+        password: 'webdav-fallback-secret-two'
+      });
+      await store.flush();
+
+      expect(store.getCredentials(first.id)?.password).toBe('webdav-fallback-secret-one');
+      expect(store.getCredentials(second.id)?.password).toBe('webdav-fallback-secret-two');
+      expect(warn).toHaveBeenCalledTimes(1);
+      const message = String(warn.mock.calls[0][0]);
+      expect(message).toContain('webdav-mounts.json');
+      expect(message).not.toContain('webdav-fallback-secret-one');
+      expect(message).not.toContain('webdav-fallback-secret-two');
+    } finally {
+      warn.mockRestore();
+      resetSecretFallbackWarnings();
+    }
   });
 
   it('updates existing mount with keepExistingPassword and clears password when omitted without flag', async () => {
@@ -354,5 +389,40 @@ describe('WebDavMountStore', () => {
     ).rejects.toThrow(/修改服务器地址后请重新输入密码/);
     expect(store.getPublic(created.id)?.baseUrl).toBe('https://nas.example.com/other-dav');
     expect(store.getCredentials(created.id)?.password).toBe('original-password');
+  });
+
+  it('upgrades legacy plain: fallback passwords to enc: on load when encryption becomes available', async () => {
+    const dir = makeTempDir();
+    const file = join(dir, 'webdav-mounts.json');
+    const plainPassword = `plain:${Buffer.from('webdav-legacy-password', 'utf8').toString('base64')}`;
+    writeFileSync(
+      file,
+      JSON.stringify([
+        {
+          id: 'm1',
+          name: 'NAS',
+          baseUrl: 'https://nas.example.com/dav',
+          username: 'alice',
+          encryptedPassword: plainPassword,
+          rootPath: '/',
+          createdAt: 1,
+          updatedAt: 2
+        }
+      ]),
+      'utf8'
+    );
+
+    const cipher = makeFakeCipher(true);
+    const store = new WebDavMountStore(file, cipher);
+    expect(store.getCredentials('m1')?.password).toBe('webdav-legacy-password');
+    await store.flush();
+
+    const rawDisk = readFileSync(file, 'utf8');
+    expect(rawDisk).not.toContain('plain:');
+    const parsed = JSON.parse(rawDisk) as Array<{ encryptedPassword: string }>;
+    expect(parsed[0].encryptedPassword.startsWith('enc:')).toBe(true);
+
+    const reloaded = new WebDavMountStore(file, cipher);
+    expect(reloaded.getCredentials('m1')?.password).toBe('webdav-legacy-password');
   });
 });

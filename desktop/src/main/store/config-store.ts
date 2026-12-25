@@ -13,6 +13,13 @@ import type {
   ThemeMode
 } from '../../shared/types';
 import { AtomicJsonWriter, readJsonSafe } from './atomic-json';
+import {
+  SecretCodec,
+  SECRET_PLAIN_PREFIX,
+  createFallbackCipher,
+  isEncodedSecret,
+  type SecretCipher
+} from './secret-codec';
 
 const ALL_PAN_IDS: readonly PanId[] = PANS.map((pan) => pan.id);
 const VALID_PAN_IDS = new Set<PanId>(ALL_PAN_IDS);
@@ -41,6 +48,42 @@ export function resolveEffectiveSpeedLimitBps(
 const CONTROL_CHARS_RE = /[\x00-\x1f\x7f]/g;
 const HAS_CONTROL_CHARS_RE = /[\x00-\x1f\x7f]/;
 const HEX_COLOR_RE = /^#[0-9a-fA-F]{3}(?:[0-9a-fA-F]{3})?$/;
+const ARIA2_UNREADABLE_PREFIX = 'aria2:';
+const BITCOMET_UNREADABLE_PREFIX = 'bitcomet:';
+const ABDM_UNREADABLE_PREFIX = 'abdm:';
+
+function normalizeEndpointOrigin(rawUrl: string): string | null {
+  try {
+    const parsed = new URL(rawUrl.trim());
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return null;
+    return parsed.origin.toLowerCase();
+  } catch {
+    return null;
+  }
+}
+
+function normalizeEndpointKey(rawUrl: string): string | null {
+  try {
+    const parsed = new URL(rawUrl.trim());
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return null;
+    const path = parsed.pathname.replace(/\/+$/, '') || '/';
+    return `${parsed.origin.toLowerCase()}${path}`;
+  } catch {
+    return null;
+  }
+}
+
+function aria2UnreadableKey(id: string, rpcUrl: string): string {
+  return `${ARIA2_UNREADABLE_PREFIX}${id}|${normalizeEndpointKey(rpcUrl) ?? rpcUrl}`;
+}
+
+function bitcometUnreadableKey(rpcUrl: string): string {
+  return `${BITCOMET_UNREADABLE_PREFIX}${normalizeEndpointOrigin(rpcUrl) ?? rpcUrl}`;
+}
+
+function abdmUnreadableKey(rpcUrl: string): string {
+  return `${ABDM_UNREADABLE_PREFIX}${normalizeEndpointOrigin(rpcUrl) ?? rpcUrl}`;
+}
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
@@ -372,13 +415,21 @@ export function createDefaultConfig(defaultDownloadDir: string): AppConfig {
 
 export class ConfigStore {
   private readonly writer: AtomicJsonWriter;
+  private readonly codec: SecretCodec;
+  // Ciphertext that could not be decrypted right now (OS keyring unavailable / corrupt).
+  // Preserved verbatim on write so unrelated config updates never wipe stored secrets.
+  private readonly unreadableSecrets = new Map<string, string>();
   private config: AppConfig;
 
-  constructor(filePath: string, defaultDownloadDir: string) {
+  constructor(filePath: string, defaultDownloadDir: string, cipher?: SecretCipher) {
     this.writer = new AtomicJsonWriter(filePath);
+    this.codec = new SecretCodec(cipher ?? createFallbackCipher(), 'config.json');
     const defaults = createDefaultConfig(defaultDownloadDir);
     const loaded = readJsonSafe<unknown>(filePath, defaults);
     this.config = normalizeConfig(loaded, defaults);
+    if (this.decodeSecretsInPlace()) {
+      void this.writer.scheduleWrite(() => this.snapshotForPersist()).catch(() => undefined);
+    }
   }
 
   get(): AppConfig {
@@ -387,12 +438,120 @@ export class ConfigStore {
 
   async update(patch: AppConfigPatch): Promise<AppConfig> {
     this.config = normalizeConfig(patch, this.config);
+    // Rebuild the set of still-valid unreadable ciphertext slots from the normalized config:
+    // - unchanged node id + endpoint (Aria2) or origin (BitComet/ABDM) keeps its ciphertext;
+    // - removed nodes, changed endpoints, or newly supplied non-empty secrets release it;
+    // - Aria2 identity never relies on raw array indexes, so invalid entries/reordering/
+    //   delete-then-add cannot shift or resurrect someone else's ciphertext.
+    this.pruneUnreadableSecrets();
     const snapshot = this.get();
-    await this.writer.scheduleWrite(() => this.config);
+    await this.writer.scheduleWrite(() => this.snapshotForPersist());
     return snapshot;
   }
 
   flush(): Promise<void> {
     return this.writer.flush();
+  }
+
+  private decodeSecretsInPlace(): boolean {
+    let needsMigration = false;
+
+    const decodeStored = (stored: string, onUnreadable: (raw: string) => void): string => {
+      if (stored.length === 0) return '';
+      if (!isEncodedSecret(stored)) {
+        // Legacy plaintext config: keep working as-is and rewrite encrypted on migration.
+        needsMigration = true;
+        return stored;
+      }
+      const decoded = this.codec.decode(stored);
+      if (decoded === null) {
+        onUnreadable(stored);
+        return '';
+      }
+      if (stored.startsWith(SECRET_PLAIN_PREFIX) && this.codec.isEncryptionAvailable()) {
+        // Previous degraded fallback can be upgraded to real encryption on this machine.
+        needsMigration = true;
+      }
+      return decoded;
+    };
+
+    for (const node of this.config.external.aria2) {
+      node.secret = decodeStored(node.secret, (raw) => {
+        this.unreadableSecrets.set(aria2UnreadableKey(node.id, node.rpcUrl), raw);
+      });
+    }
+    this.config.external.bitcomet.password = decodeStored(
+      this.config.external.bitcomet.password,
+      (raw) => {
+        this.unreadableSecrets.set(
+          bitcometUnreadableKey(this.config.external.bitcomet.rpcUrl),
+          raw
+        );
+      }
+    );
+    this.config.external.abdm.apiKey = decodeStored(this.config.external.abdm.apiKey, (raw) => {
+      this.unreadableSecrets.set(abdmUnreadableKey(this.config.external.abdm.rpcUrl), raw);
+    });
+
+    return needsMigration;
+  }
+
+  private pruneUnreadableSecrets(): void {
+    const validKeys = new Set<string>();
+    for (const node of this.config.external.aria2) {
+      if (node.secret === '') {
+        validKeys.add(aria2UnreadableKey(node.id, node.rpcUrl));
+      }
+    }
+    if (this.config.external.bitcomet.password === '') {
+      validKeys.add(bitcometUnreadableKey(this.config.external.bitcomet.rpcUrl));
+    }
+    if (this.config.external.abdm.apiKey === '') {
+      validKeys.add(abdmUnreadableKey(this.config.external.abdm.rpcUrl));
+    }
+    for (const key of [...this.unreadableSecrets.keys()]) {
+      if (!validKeys.has(key)) {
+        this.unreadableSecrets.delete(key);
+      }
+    }
+  }
+
+  private encodeSecretField(
+    container: Record<string, unknown>,
+    field: string,
+    overrideKey: string
+  ): void {
+    const value = container[field];
+    if (typeof value !== 'string') return;
+    if (value.length === 0) {
+      const preserved = this.unreadableSecrets.get(overrideKey);
+      if (preserved) {
+        container[field] = preserved;
+      }
+      return;
+    }
+    container[field] = this.codec.encode(value);
+  }
+
+  private snapshotForPersist(): AppConfig {
+    const snapshot = structuredClone(this.config);
+    snapshot.external.aria2.forEach((node) => {
+      this.encodeSecretField(
+        node as unknown as Record<string, unknown>,
+        'secret',
+        aria2UnreadableKey(node.id, node.rpcUrl)
+      );
+    });
+    this.encodeSecretField(
+      snapshot.external.bitcomet as unknown as Record<string, unknown>,
+      'password',
+      bitcometUnreadableKey(snapshot.external.bitcomet.rpcUrl)
+    );
+    this.encodeSecretField(
+      snapshot.external.abdm as unknown as Record<string, unknown>,
+      'apiKey',
+      abdmUnreadableKey(snapshot.external.abdm.rpcUrl)
+    );
+    return snapshot;
   }
 }

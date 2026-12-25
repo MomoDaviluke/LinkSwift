@@ -69,7 +69,8 @@ import { ConfigStore, resolveEffectiveSpeedLimitBps } from './store/config-store
 import { DriverAuthStore } from './store/driver-auth-store';
 import { GMStore } from './store/gm-store';
 import { ResourceLedgerStore } from './store/resource-ledger';
-import { WebDavMountStore, type SecretCipher } from './store/webdav-store';
+import type { SecretCipher } from './store/secret-codec';
+import { WebDavMountStore } from './store/webdav-store';
 
 // Minimal 16x16 indigo PNG fallback when resources/icon.png is not yet generated
 const FALLBACK_TRAY_ICON_DATA_URL =
@@ -606,10 +607,10 @@ function ensureCoreServices(): void {
   const userDataDir = app.getPath('userData');
   const defaultDownloadDir = app.getPath('downloads');
 
-  configStore = new ConfigStore(join(userDataDir, 'config.json'), defaultDownloadDir);
-  gmStore = new GMStore(join(userDataDir, 'gm-store.json'));
-  resourceLedgerStore = new ResourceLedgerStore(join(userDataDir, 'resource-ledger.json'));
   const secretCipher = createElectronSecretCipher();
+  configStore = new ConfigStore(join(userDataDir, 'config.json'), defaultDownloadDir, secretCipher);
+  gmStore = new GMStore(join(userDataDir, 'gm-store.json'), secretCipher);
+  resourceLedgerStore = new ResourceLedgerStore(join(userDataDir, 'resource-ledger.json'));
   webdavMountStore = new WebDavMountStore(
     join(userDataDir, 'webdav-mounts.json'),
     secretCipher

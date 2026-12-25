@@ -2,6 +2,15 @@ import { randomUUID } from 'node:crypto';
 import type { WebDavMountInput, WebDavMountPublic } from '../../shared/types';
 import { parseRawEncodedPathEntries } from '../drivers/webdav-path';
 import { AtomicJsonWriter, readJsonSafe } from './atomic-json';
+import {
+  SECRET_PLAIN_PREFIX,
+  SecretCodec,
+  createFallbackCipher,
+  isEncodedSecret,
+  type SecretCipher
+} from './secret-codec';
+
+export type { SecretCipher } from './secret-codec';
 
 export const MAX_WEBDAV_MOUNTS = 16;
 
@@ -13,14 +22,6 @@ const MAX_ROOT_PATH_LENGTH = 512;
 const MAX_ID_LENGTH = 64;
 const CONTROL_CHARS_RE = /[\x00-\x1f\x7f]/;
 const HEX_COLOR_RE = /^#[0-9a-fA-F]{3}(?:[0-9a-fA-F]{3})?$/;
-const ENC_PREFIX = 'enc:';
-const PLAIN_PREFIX = 'plain:';
-
-export interface SecretCipher {
-  isEncryptionAvailable(): boolean;
-  encrypt(plain: string): string;
-  decrypt(cipherText: string): string;
-}
 
 interface WebDavMountRecord {
   id: string;
@@ -41,42 +42,6 @@ export interface WebDavMountCredentials {
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
-}
-
-function createFallbackCipher(): SecretCipher {
-  return {
-    isEncryptionAvailable: () => false,
-    encrypt: (plain: string) => Buffer.from(plain, 'utf8').toString('base64'),
-    decrypt: (cipherText: string) => Buffer.from(cipherText, 'base64').toString('utf8')
-  };
-}
-
-function encodeSecret(plain: string, cipher: SecretCipher): string {
-  if (!plain) return '';
-  if (cipher.isEncryptionAvailable()) {
-    return `${ENC_PREFIX}${cipher.encrypt(plain)}`;
-  }
-  return `${PLAIN_PREFIX}${Buffer.from(plain, 'utf8').toString('base64')}`;
-}
-
-function decodeSecret(stored: string, cipher: SecretCipher): string {
-  if (!stored) return '';
-  if (stored.startsWith(ENC_PREFIX)) {
-    if (!cipher.isEncryptionAvailable()) return '';
-    try {
-      return cipher.decrypt(stored.slice(ENC_PREFIX.length));
-    } catch {
-      return '';
-    }
-  }
-  if (stored.startsWith(PLAIN_PREFIX)) {
-    try {
-      return Buffer.from(stored.slice(PLAIN_PREFIX.length), 'base64').toString('utf8');
-    } catch {
-      return '';
-    }
-  }
-  return '';
 }
 
 function normalizeName(raw: unknown): string {
@@ -199,12 +164,12 @@ function cloneRecord(record: WebDavMountRecord): WebDavMountRecord {
 
 export class WebDavMountStore {
   private readonly writer: AtomicJsonWriter;
-  private readonly cipher: SecretCipher;
+  private readonly codec: SecretCodec;
   private records: WebDavMountRecord[] = [];
 
   constructor(filePath: string, cipher?: SecretCipher) {
     this.writer = new AtomicJsonWriter(filePath);
-    this.cipher = cipher ?? createFallbackCipher();
+    this.codec = new SecretCodec(cipher ?? createFallbackCipher(), 'webdav-mounts.json');
     this.loadPersisted(filePath);
   }
 
@@ -222,7 +187,7 @@ export class WebDavMountStore {
     if (!record) return undefined;
     return {
       mount: toPublic(record),
-      password: decodeSecret(record.encryptedPassword, this.cipher)
+      password: this.codec.decode(record.encryptedPassword) ?? ''
     };
   }
 
@@ -265,7 +230,7 @@ export class WebDavMountStore {
       encryptedPassword = existing.encryptedPassword;
     } else {
       const password = validatePassword(input.password);
-      encryptedPassword = encodeSecret(password, this.cipher);
+      encryptedPassword = this.codec.encode(password);
     }
 
     const saved: WebDavMountRecord = existing
@@ -324,6 +289,7 @@ export class WebDavMountStore {
     const seenIds = new Set<string>();
     const seenKeys = new Set<string>();
     const now = Date.now();
+    let needsMigration = false;
 
     for (const entry of raw) {
       if (this.records.length >= MAX_WEBDAV_MOUNTS) break;
@@ -345,12 +311,26 @@ export class WebDavMountStore {
             : undefined;
         const encryptedPassword =
           typeof entry.encryptedPassword === 'string' ? entry.encryptedPassword : '';
-        const validStoredSecret =
-          encryptedPassword === '' ||
-          encryptedPassword.startsWith(ENC_PREFIX) ||
-          encryptedPassword.startsWith(PLAIN_PREFIX)
-            ? encryptedPassword
-            : '';
+        let validStoredSecret = '';
+        if (encryptedPassword.length > 0 && isEncodedSecret(encryptedPassword)) {
+          if (
+            encryptedPassword.startsWith(SECRET_PLAIN_PREFIX) &&
+            this.codec.isEncryptionAvailable()
+          ) {
+            const decoded = this.codec.decode(encryptedPassword);
+            if (decoded !== null) {
+              const upgraded = this.codec.encode(decoded);
+              validStoredSecret = upgraded;
+              if (upgraded !== encryptedPassword) {
+                needsMigration = true;
+              }
+            } else {
+              validStoredSecret = encryptedPassword;
+            }
+          } else {
+            validStoredSecret = encryptedPassword;
+          }
+        }
 
         const key = makeMountKey(baseUrl, rootPath);
         if (seenKeys.has(key)) continue;
@@ -380,6 +360,9 @@ export class WebDavMountStore {
       } catch {
         // Skip invalid persisted entries without failing startup
       }
+    }
+    if (needsMigration) {
+      void this.writer.scheduleWrite(() => this.records.map(cloneRecord)).catch(() => undefined);
     }
   }
 }

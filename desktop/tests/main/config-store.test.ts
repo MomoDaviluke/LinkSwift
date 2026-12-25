@@ -1,7 +1,7 @@
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   ConfigStore,
   DEFAULT_FOCUS_SPEED_LIMIT_BPS,
@@ -10,6 +10,14 @@ import {
   createDefaultConfig,
   resolveEffectiveSpeedLimitBps
 } from '../../src/main/store/config-store';
+import {
+  buildPortableBackup,
+  mergeImportedConfig
+} from '../../src/main/store/portable-backup';
+import {
+  resetSecretFallbackWarnings,
+  type SecretCipher
+} from '../../src/main/store/secret-codec';
 import { PANS } from '../../src/shared/pans';
 import type { PanId, StartupViewMode, ThemeMode } from '../../src/shared/types';
 
@@ -19,6 +27,62 @@ function makeTempDir(): string {
   const dir = mkdtempSync(join(tmpdir(), 'linkswift-config-store-'));
   tempDirs.push(dir);
   return dir;
+}
+
+function makeFakeCipher(available = true): SecretCipher {
+  const key = 0x5a;
+  return {
+    isEncryptionAvailable: () => available,
+    encrypt: (plain: string) =>
+      Buffer.from(Buffer.from(plain, 'utf8').map((byte) => byte ^ key)).toString('hex'),
+    decrypt: (cipherText: string) =>
+      Buffer.from(Buffer.from(cipherText, 'hex').map((byte) => byte ^ key)).toString('utf8')
+  };
+}
+
+interface DiskExternalConfig {
+  aria2: Array<{
+    id: string;
+    name: string;
+    rpcUrl: string;
+    secret: string;
+    dir: string;
+    isDefault: boolean;
+  }>;
+  bitcomet: { rpcUrl: string; username: string; password: string; dir: string };
+  abdm: { rpcUrl: string; apiKey: string; dir: string };
+}
+
+function readDiskConfig(file: string): { theme: string; external: DiskExternalConfig } {
+  return JSON.parse(readFileSync(file, 'utf8')) as {
+    theme: string;
+    external: DiskExternalConfig;
+  };
+}
+
+const ARIA2_URL = 'http://127.0.0.1:6800/jsonrpc';
+const BITCOMET_URL = 'http://127.0.0.1:8080/panel/task_add_httpftp_result';
+const ABDM_URL = 'http://127.0.0.1:15151';
+
+async function seedEncryptedConfig(file: string, cipher: SecretCipher): Promise<void> {
+  const store = new ConfigStore(file, 'C:\\DL', cipher);
+  await store.update({
+    external: {
+      aria2: [
+        {
+          id: 'a1',
+          name: 'A1',
+          rpcUrl: ARIA2_URL,
+          secret: 'aria2-locked-secret',
+          dir: '',
+          isDefault: true
+        }
+      ],
+      bitcomet: { password: 'bitcomet-locked-secret' },
+      abdm: { apiKey: 'abdm-locked-secret' }
+    }
+  });
+  await store.flush();
 }
 
 afterEach(() => {
@@ -111,7 +175,7 @@ describe('ConfigStore', () => {
     expect(fresh.external.abdm.apiKey).toBe('');
   });
 
-  it('falls back to defaults on corrupted JSON and normalizes out-of-range loaded values', () => {
+  it('falls back to defaults on corrupted JSON and normalizes out-of-range loaded values', async () => {
     const dir = makeTempDir();
     const corruptFile = join(dir, 'corrupt.json');
     writeFileSync(corruptFile, '{{{bad', 'utf8');
@@ -140,7 +204,8 @@ describe('ConfigStore', () => {
       'utf8'
     );
 
-    const loaded = new ConfigStore(dirtyFile, 'C:\\DL').get();
+    const dirtyStore = new ConfigStore(dirtyFile, 'C:\\DL');
+    const loaded = dirtyStore.get();
     expect(loaded.downloadDir).toBe('C:\\DL');
     expect(loaded.defaultThreads).toBe(64);
     expect(loaded.maxConcurrentTasks).toBe(1);
@@ -153,6 +218,8 @@ describe('ConfigStore', () => {
       apiKey: 'k1',
       dir: ''
     });
+    // Legacy plaintext migration is scheduled on load; wait for it before afterEach deletes the dir.
+    await dirtyStore.flush();
   });
 
   it('deep-merges updates and clamps numeric/enum boundaries', async () => {
@@ -430,5 +497,548 @@ describe('ConfigStore', () => {
     expect(new ConfigStore(file, 'C:\\DL').get().focusModeSpeedLimitBps).toBe(
       MAX_FOCUS_SPEED_LIMIT_BPS
     );
+  });
+
+  it('encrypts external downloader secrets on disk while keeping them usable in memory', async () => {
+    const dir = makeTempDir();
+    const file = join(dir, 'config.json');
+    const cipher = makeFakeCipher(true);
+    const store = new ConfigStore(file, 'C:\\DL', cipher);
+
+    await store.update({
+      external: {
+        aria2: [
+          {
+            id: 'a1',
+            name: 'A1',
+            rpcUrl: 'http://127.0.0.1:6800/jsonrpc',
+            secret: 'aria2-secret-token',
+            dir: '',
+            isDefault: true
+          }
+        ],
+        bitcomet: { password: 'bitcomet-secret-pass' },
+        abdm: { apiKey: 'abdm-secret-key' }
+      }
+    });
+    await store.flush();
+
+    expect(store.get().external.aria2[0].secret).toBe('aria2-secret-token');
+    expect(store.get().external.bitcomet.password).toBe('bitcomet-secret-pass');
+    expect(store.get().external.abdm.apiKey).toBe('abdm-secret-key');
+
+    const rawDisk = readFileSync(file, 'utf8');
+    expect(rawDisk).not.toContain('aria2-secret-token');
+    expect(rawDisk).not.toContain('bitcomet-secret-pass');
+    expect(rawDisk).not.toContain('abdm-secret-key');
+    expect(rawDisk).toContain('"enc:');
+
+    const reloaded = new ConfigStore(file, 'C:\\DL', cipher);
+    expect(reloaded.get().external.aria2[0].secret).toBe('aria2-secret-token');
+    expect(reloaded.get().external.bitcomet.password).toBe('bitcomet-secret-pass');
+    expect(reloaded.get().external.abdm.apiKey).toBe('abdm-secret-key');
+  });
+
+  it('reads legacy plaintext secrets and migrates them to encrypted storage without losing settings', async () => {
+    const dir = makeTempDir();
+    const file = join(dir, 'config.json');
+    writeFileSync(
+      file,
+      JSON.stringify({
+        theme: 'dark',
+        defaultThreads: 12,
+        external: {
+          aria2: [
+            {
+              id: 'a1',
+              name: 'A1',
+              rpcUrl: 'http://127.0.0.1:6800/jsonrpc',
+              secret: 'legacy-aria2-secret',
+              dir: '',
+              isDefault: true
+            }
+          ],
+          bitcomet: {
+            rpcUrl: 'http://127.0.0.1:8080/panel/task_add_httpftp_result',
+            username: 'admin',
+            password: 'legacy-bitcomet-pass',
+            dir: ''
+          },
+          abdm: {
+            rpcUrl: 'http://127.0.0.1:15151',
+            apiKey: 'legacy-abdm-key',
+            dir: ''
+          }
+        }
+      }),
+      'utf8'
+    );
+
+    const cipher = makeFakeCipher(true);
+    const store = new ConfigStore(file, 'C:\\DL', cipher);
+    expect(store.get().theme).toBe('dark');
+    expect(store.get().defaultThreads).toBe(12);
+    expect(store.get().external.aria2[0].secret).toBe('legacy-aria2-secret');
+    expect(store.get().external.bitcomet.password).toBe('legacy-bitcomet-pass');
+    expect(store.get().external.abdm.apiKey).toBe('legacy-abdm-key');
+
+    await store.flush();
+    const rawDisk = readFileSync(file, 'utf8');
+    expect(rawDisk).not.toContain('legacy-aria2-secret');
+    expect(rawDisk).not.toContain('legacy-bitcomet-pass');
+    expect(rawDisk).not.toContain('legacy-abdm-key');
+    expect(rawDisk).toContain('"enc:');
+
+    const reloaded = new ConfigStore(file, 'C:\\DL', cipher);
+    expect(reloaded.get().theme).toBe('dark');
+    expect(reloaded.get().defaultThreads).toBe(12);
+    expect(reloaded.get().external.aria2[0].secret).toBe('legacy-aria2-secret');
+    expect(reloaded.get().external.bitcomet.password).toBe('legacy-bitcomet-pass');
+    expect(reloaded.get().external.abdm.apiKey).toBe('legacy-abdm-key');
+  });
+
+  it('warns once with a de-identified message and uses plain: fallback when encryption is unavailable', async () => {
+    resetSecretFallbackWarnings();
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    try {
+      const dir = makeTempDir();
+      const file = join(dir, 'config.json');
+      const store = new ConfigStore(file, 'C:\\DL', makeFakeCipher(false));
+
+      await store.update({ external: { abdm: { apiKey: 'fallback-abdm-key' } } });
+      await store.update({ external: { bitcomet: { password: 'fallback-bc-pass' } } });
+      await store.flush();
+
+      const rawDisk = readFileSync(file, 'utf8');
+      expect(rawDisk).toContain('"plain:');
+      expect(rawDisk).not.toContain('fallback-abdm-key');
+      expect(rawDisk).not.toContain('fallback-bc-pass');
+
+      expect(warn).toHaveBeenCalledTimes(1);
+      const message = String(warn.mock.calls[0][0]);
+      expect(message).toContain('config.json');
+      expect(message).not.toContain('fallback-abdm-key');
+      expect(message).not.toContain('fallback-bc-pass');
+
+      const reloaded = new ConfigStore(file, 'C:\\DL', makeFakeCipher(false));
+      expect(reloaded.get().external.abdm.apiKey).toBe('fallback-abdm-key');
+      expect(reloaded.get().external.bitcomet.password).toBe('fallback-bc-pass');
+    } finally {
+      warn.mockRestore();
+      resetSecretFallbackWarnings();
+    }
+  });
+
+  it('preserves unreadable ciphertext across unrelated updates when encryption is unavailable', async () => {
+    const dir = makeTempDir();
+    const file = join(dir, 'config.json');
+    const writer = new ConfigStore(file, 'C:\\DL', makeFakeCipher(true));
+    await writer.update({ external: { abdm: { apiKey: 'secret-abdm-key' } } });
+    await writer.flush();
+    const before = JSON.parse(readFileSync(file, 'utf8')) as {
+      external: { abdm: { apiKey: string } };
+    };
+    expect(before.external.abdm.apiKey.startsWith('enc:')).toBe(true);
+
+    const locked = new ConfigStore(file, 'C:\\DL', makeFakeCipher(false));
+    expect(locked.get().external.abdm.apiKey).toBe('');
+    await locked.update({ theme: 'dark' });
+    await locked.flush();
+
+    const after = JSON.parse(readFileSync(file, 'utf8')) as {
+      theme: string;
+      external: { abdm: { apiKey: string } };
+    };
+    expect(after.theme).toBe('dark');
+    expect(after.external.abdm.apiKey).toBe(before.external.abdm.apiKey);
+
+    // Explicitly supplying the secret field replaces the preserved ciphertext.
+    await locked.update({ external: { abdm: { apiKey: 'replacement-key' } } });
+    await locked.flush();
+    const reloaded = new ConfigStore(file, 'C:\\DL', makeFakeCipher(true));
+    expect(reloaded.get().external.abdm.apiKey).toBe('replacement-key');
+  });
+
+  it('keeps portable backup exports secret-free and imports preserve local encrypted secrets', async () => {
+    const dir = makeTempDir();
+    const file = join(dir, 'config.json');
+    const cipher = makeFakeCipher(true);
+    const store = new ConfigStore(file, 'C:\\DL', cipher);
+    await store.update({
+      theme: 'dark',
+      external: {
+        aria2: [
+          {
+            id: 'a1',
+            name: 'A1',
+            rpcUrl: 'http://127.0.0.1:6800/jsonrpc',
+            secret: 'aria2-secret-token',
+            dir: '',
+            isDefault: true
+          }
+        ],
+        bitcomet: { password: 'bitcomet-secret-pass' },
+        abdm: { apiKey: 'abdm-secret-key' }
+      }
+    });
+    await store.flush();
+
+    const backup = buildPortableBackup({
+      appVersion: '2.0.0',
+      config: store.get(),
+      webdavMounts: [],
+      ledgerItems: []
+    });
+    const serialized = JSON.stringify(backup);
+    expect(serialized).not.toContain('aria2-secret-token');
+    expect(serialized).not.toContain('bitcomet-secret-pass');
+    expect(serialized).not.toContain('abdm-secret-key');
+    expect(serialized).not.toContain('enc:');
+    expect(backup.config.external?.aria2?.[0].secret).toBe('');
+    expect(backup.config.external?.bitcomet?.password).toBe('');
+    expect(backup.config.external?.abdm?.apiKey).toBe('');
+
+    const merged = mergeImportedConfig(
+      store.get(),
+      {
+        theme: 'light',
+        external: {
+          aria2: [
+            {
+              id: 'a1',
+              name: 'A1',
+              rpcUrl: 'http://127.0.0.1:6800/jsonrpc',
+              secret: '',
+              dir: '',
+              isDefault: true
+            }
+          ],
+          bitcomet: {
+            rpcUrl: 'http://127.0.0.1:8080/panel/task_add_httpftp_result',
+            username: 'admin',
+            password: '',
+            dir: ''
+          },
+          abdm: { rpcUrl: 'http://127.0.0.1:15151', apiKey: '', dir: '' }
+        }
+      },
+      { dirExists: () => false }
+    );
+    expect(merged.external?.aria2?.[0].secret).toBe('aria2-secret-token');
+    expect(merged.external?.bitcomet?.password).toBe('bitcomet-secret-pass');
+    expect(merged.external?.abdm?.apiKey).toBe('abdm-secret-key');
+
+    await store.update(merged);
+    await store.flush();
+    const rawDisk = readFileSync(file, 'utf8');
+    expect(rawDisk).not.toContain('aria2-secret-token');
+    expect(rawDisk).not.toContain('bitcomet-secret-pass');
+    expect(rawDisk).not.toContain('abdm-secret-key');
+    const reloaded = new ConfigStore(file, 'C:\\DL', cipher);
+    expect(reloaded.get().external.aria2[0].secret).toBe('aria2-secret-token');
+    expect(reloaded.get().external.bitcomet.password).toBe('bitcomet-secret-pass');
+    expect(reloaded.get().external.abdm.apiKey).toBe('abdm-secret-key');
+  });
+
+  it('preserves encrypted secrets when a secret-free backup import runs while encryption is unavailable', async () => {
+    const dir = makeTempDir();
+    const file = join(dir, 'config.json');
+    const cipher = makeFakeCipher(true);
+    await seedEncryptedConfig(file, cipher);
+    const before = readDiskConfig(file);
+    expect(before.external.aria2[0].secret.startsWith('enc:')).toBe(true);
+    expect(before.external.bitcomet.password.startsWith('enc:')).toBe(true);
+    expect(before.external.abdm.apiKey.startsWith('enc:')).toBe(true);
+
+    const locked = new ConfigStore(file, 'C:\\DL', makeFakeCipher(false));
+    expect(locked.get().external.aria2[0].secret).toBe('');
+    expect(locked.get().external.bitcomet.password).toBe('');
+    expect(locked.get().external.abdm.apiKey).toBe('');
+
+    const imported = mergeImportedConfig(
+      locked.get(),
+      {
+        external: {
+          aria2: [
+            {
+              id: 'a1',
+              name: 'A1',
+              rpcUrl: ARIA2_URL,
+              secret: '',
+              dir: '',
+              isDefault: true
+            }
+          ],
+          bitcomet: {
+            rpcUrl: BITCOMET_URL,
+            username: 'admin',
+            password: '',
+            dir: ''
+          },
+          abdm: { rpcUrl: ABDM_URL, apiKey: '', dir: '' }
+        }
+      },
+      { dirExists: () => false }
+    );
+    await locked.update(imported);
+    await locked.flush();
+
+    const after = readDiskConfig(file);
+    expect(after.external.aria2[0].secret).toBe(before.external.aria2[0].secret);
+    expect(after.external.bitcomet.password).toBe(before.external.bitcomet.password);
+    expect(after.external.abdm.apiKey).toBe(before.external.abdm.apiKey);
+
+    const unlocked = new ConfigStore(file, 'C:\\DL', cipher);
+    expect(unlocked.get().external.aria2[0].secret).toBe('aria2-locked-secret');
+    expect(unlocked.get().external.bitcomet.password).toBe('bitcomet-locked-secret');
+    expect(unlocked.get().external.abdm.apiKey).toBe('abdm-locked-secret');
+  });
+
+  it('preserves encrypted secrets across non-secret external edits with empty secret fields while locked', async () => {
+    const dir = makeTempDir();
+    const file = join(dir, 'config.json');
+    const cipher = makeFakeCipher(true);
+    await seedEncryptedConfig(file, cipher);
+    const before = readDiskConfig(file);
+
+    const locked = new ConfigStore(file, 'C:\\DL', makeFakeCipher(false));
+    await locked.update({
+      external: {
+        aria2: [
+          {
+            id: 'a1',
+            name: 'Renamed A1',
+            rpcUrl: ARIA2_URL,
+            secret: '',
+            dir: 'D:\\aria2',
+            isDefault: true
+          }
+        ],
+        bitcomet: {
+          rpcUrl: BITCOMET_URL,
+          username: 'new-user',
+          password: '',
+          dir: 'D:\\bitcomet'
+        },
+        abdm: { rpcUrl: ABDM_URL, apiKey: '', dir: 'D:\\abdm' }
+      }
+    });
+    await locked.flush();
+
+    const after = readDiskConfig(file);
+    expect(after.external.aria2[0].name).toBe('Renamed A1');
+    expect(after.external.aria2[0].dir).toBe('D:\\aria2');
+    expect(after.external.aria2[0].secret).toBe(before.external.aria2[0].secret);
+    expect(after.external.bitcomet.username).toBe('new-user');
+    expect(after.external.bitcomet.dir).toBe('D:\\bitcomet');
+    expect(after.external.bitcomet.password).toBe(before.external.bitcomet.password);
+    expect(after.external.abdm.dir).toBe('D:\\abdm');
+    expect(after.external.abdm.apiKey).toBe(before.external.abdm.apiKey);
+  });
+
+  it('releases old ciphertext when an endpoint changes or a new non-empty secret is supplied while locked', async () => {
+    const dir = makeTempDir();
+    const file = join(dir, 'config.json');
+    const cipher = makeFakeCipher(true);
+    await seedEncryptedConfig(file, cipher);
+    const before = readDiskConfig(file);
+
+    const locked = new ConfigStore(file, 'C:\\DL', makeFakeCipher(false));
+    await locked.update({
+      external: {
+        aria2: [
+          {
+            id: 'a1',
+            name: 'A1',
+            rpcUrl: 'http://127.0.0.1:6900/jsonrpc',
+            secret: '',
+            dir: '',
+            isDefault: true
+          }
+        ]
+      }
+    });
+    await locked.flush();
+    let disk = readDiskConfig(file);
+    expect(disk.external.aria2[0].rpcUrl).toBe('http://127.0.0.1:6900/jsonrpc');
+    expect(disk.external.aria2[0].secret).toBe('');
+    expect(JSON.stringify(disk)).not.toContain(before.external.aria2[0].secret);
+
+    await locked.update({
+      external: {
+        bitcomet: {
+          rpcUrl: BITCOMET_URL,
+          username: 'admin',
+          password: 'fresh-bitcomet-password',
+          dir: ''
+        }
+      }
+    });
+    await locked.flush();
+    disk = readDiskConfig(file);
+    expect(disk.external.bitcomet.password).not.toBe(before.external.bitcomet.password);
+    expect(disk.external.bitcomet.password.startsWith('plain:')).toBe(true);
+    expect(JSON.stringify(disk)).not.toContain(before.external.bitcomet.password);
+
+    await locked.update({
+      external: { abdm: { rpcUrl: 'http://127.0.0.1:15152', apiKey: '', dir: '' } }
+    });
+    await locked.flush();
+    disk = readDiskConfig(file);
+    expect(disk.external.abdm.rpcUrl).toBe('http://127.0.0.1:15152');
+    expect(disk.external.abdm.apiKey).toBe('');
+    expect(JSON.stringify(disk)).not.toContain(before.external.abdm.apiKey);
+
+    const unlocked = new ConfigStore(file, 'C:\\DL', cipher);
+    expect(unlocked.get().external.aria2[0].secret).toBe('');
+    expect(unlocked.get().external.bitcomet.password).toBe('fresh-bitcomet-password');
+    expect(unlocked.get().external.abdm.apiKey).toBe('');
+  });
+
+  it('aligns Aria2 ciphertext by id + endpoint across invalid entries, reorder, deletion and new nodes while locked', async () => {
+    const dir = makeTempDir();
+    const file = join(dir, 'config.json');
+    const cipher = makeFakeCipher(true);
+    const e1 = 'http://127.0.0.1:6801/jsonrpc';
+    const e2 = 'http://127.0.0.1:6802/jsonrpc';
+    const e3 = 'http://127.0.0.1:6803/jsonrpc';
+    const e4 = 'http://127.0.0.1:6804/jsonrpc';
+    const writer = new ConfigStore(file, 'C:\\DL', cipher);
+    await writer.update({
+      external: {
+        aria2: [
+          { id: 'a1', name: 'A1', rpcUrl: e1, secret: 'aria2-secret-one', dir: '', isDefault: true },
+          { id: 'a2', name: 'A2', rpcUrl: e2, secret: 'aria2-secret-two', dir: '', isDefault: false },
+          { id: 'a3', name: 'A3', rpcUrl: e3, secret: 'aria2-secret-three', dir: '', isDefault: false }
+        ]
+      }
+    });
+    await writer.flush();
+    const before = readDiskConfig(file);
+    const beforeByNode = new Map(
+      before.external.aria2.map((node) => [node.id, node.secret] as const)
+    );
+    expect(new Set(beforeByNode.values()).size).toBe(3);
+
+    // Invalid entries before valid nodes must not shift the identity mapping.
+    const corrupted = JSON.parse(readFileSync(file, 'utf8')) as {
+      external: { aria2: unknown[] };
+    };
+    corrupted.external.aria2 = [null, 'garbage', ...before.external.aria2];
+    writeFileSync(file, JSON.stringify(corrupted), 'utf8');
+
+    const locked = new ConfigStore(file, 'C:\\DL', makeFakeCipher(false));
+    await locked.update({ theme: 'dark' });
+    await locked.flush();
+    let disk = readDiskConfig(file);
+    expect(disk.external.aria2.map((node) => node.id)).toEqual(['a1', 'a2', 'a3']);
+    for (const node of disk.external.aria2) {
+      expect(node.secret).toBe(beforeByNode.get(node.id));
+    }
+
+    const [diskA1, diskA2, diskA3] = disk.external.aria2;
+    await locked.update({
+      external: {
+        aria2: [
+          { ...diskA3, secret: '' },
+          { ...diskA1, secret: '' },
+          { ...diskA2, secret: '' }
+        ]
+      }
+    });
+    await locked.flush();
+    disk = readDiskConfig(file);
+    expect(disk.external.aria2.map((node) => node.id)).toEqual(['a3', 'a1', 'a2']);
+    expect(disk.external.aria2[0].secret).toBe(beforeByNode.get('a3'));
+    expect(disk.external.aria2[1].secret).toBe(beforeByNode.get('a1'));
+    expect(disk.external.aria2[2].secret).toBe(beforeByNode.get('a2'));
+
+    await locked.update({
+      external: {
+        aria2: [
+          { ...disk.external.aria2[1], secret: '' },
+          { ...disk.external.aria2[2], secret: '' }
+        ]
+      }
+    });
+    await locked.flush();
+    disk = readDiskConfig(file);
+    expect(disk.external.aria2.map((node) => node.id)).toEqual(['a1', 'a2']);
+    expect(readFileSync(file, 'utf8')).not.toContain(beforeByNode.get('a3'));
+
+    await locked.update({
+      external: {
+        aria2: [
+          { id: 'a4', name: 'A4', rpcUrl: e4, secret: '', dir: '', isDefault: true },
+          { ...disk.external.aria2[0], secret: '' },
+          { ...disk.external.aria2[1], secret: '' }
+        ]
+      }
+    });
+    await locked.flush();
+    disk = readDiskConfig(file);
+    expect(disk.external.aria2.map((node) => node.id)).toEqual(['a4', 'a1', 'a2']);
+    expect(disk.external.aria2[0].secret).toBe('');
+    expect(disk.external.aria2[1].secret).toBe(beforeByNode.get('a1'));
+    expect(disk.external.aria2[2].secret).toBe(beforeByNode.get('a2'));
+    expect(readFileSync(file, 'utf8')).not.toContain(beforeByNode.get('a3'));
+
+    const unlocked = new ConfigStore(file, 'C:\\DL', cipher);
+    expect(unlocked.get().external.aria2.map((node) => [node.id, node.secret])).toEqual([
+      ['a4', ''],
+      ['a1', 'aria2-secret-one'],
+      ['a2', 'aria2-secret-two']
+    ]);
+  });
+
+  it('upgrades legacy plain: fallback secrets to enc: on load when encryption becomes available', async () => {
+    const dir = makeTempDir();
+    const file = join(dir, 'config.json');
+    const plain = (value: string): string =>
+      `plain:${Buffer.from(value, 'utf8').toString('base64')}`;
+    writeFileSync(
+      file,
+      JSON.stringify({
+        external: {
+          aria2: [
+            {
+              id: 'a1',
+              name: 'A1',
+              rpcUrl: ARIA2_URL,
+              secret: plain('legacy-fallback-aria2'),
+              dir: '',
+              isDefault: true
+            }
+          ],
+          bitcomet: {
+            rpcUrl: BITCOMET_URL,
+            username: 'admin',
+            password: plain('legacy-fallback-bitcomet'),
+            dir: ''
+          },
+          abdm: { rpcUrl: ABDM_URL, apiKey: plain('legacy-fallback-abdm'), dir: '' }
+        }
+      }),
+      'utf8'
+    );
+
+    const cipher = makeFakeCipher(true);
+    const store = new ConfigStore(file, 'C:\\DL', cipher);
+    expect(store.get().external.aria2[0].secret).toBe('legacy-fallback-aria2');
+    expect(store.get().external.bitcomet.password).toBe('legacy-fallback-bitcomet');
+    expect(store.get().external.abdm.apiKey).toBe('legacy-fallback-abdm');
+    await store.flush();
+
+    const raw = readFileSync(file, 'utf8');
+    expect(raw).not.toContain('plain:');
+    const disk = readDiskConfig(file);
+    expect(disk.external.aria2[0].secret.startsWith('enc:')).toBe(true);
+    expect(disk.external.bitcomet.password.startsWith('enc:')).toBe(true);
+    expect(disk.external.abdm.apiKey.startsWith('enc:')).toBe(true);
+
+    const reloaded = new ConfigStore(file, 'C:\\DL', cipher);
+    expect(reloaded.get().external.aria2[0].secret).toBe('legacy-fallback-aria2');
+    expect(reloaded.get().external.bitcomet.password).toBe('legacy-fallback-bitcomet');
+    expect(reloaded.get().external.abdm.apiKey).toBe('legacy-fallback-abdm');
   });
 });

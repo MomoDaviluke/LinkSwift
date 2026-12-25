@@ -31,7 +31,9 @@ export const PAN_ACCELERATION_POLICIES: Record<PanId, PanAccelerationPolicy> = {
   aliyun: { panId: 'aliyun', threads: 32, referer: 'https://www.alipan.com/' },
   uc: {
     panId: 'uc',
-    threads: 32,
+    // Aligned with Quark's 48-thread ceiling: UC shares the same cloud-drive API family and the
+    // value is only an adaptive ceiling (starts at 12, backs off immediately on 403/429/resets).
+    threads: 48,
     userAgent: UC_DOWNLOAD_UA,
     extraHeaders: {
       'Sec-Ch-Ua': '"Not=A?Brand";v="99", "Chromium";v="100", "Google Chrome";v="100"'

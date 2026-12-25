@@ -847,13 +847,6 @@ async function main() {
       adaptiveConcurrency: true
     });
 
-    // Precompute expected SHA-256 hashes BEFORE enabling the main-process UI event loop monitor
-    // so synchronous hash preparation does not taint coordinator UI responsiveness measurement.
-    console.log('Preparing deterministic payload checksums...');
-    const expectedShaA = computeExpectedSha256(buildPatternBuffer(0xa11ce501), SCENARIO_A_SIZE_BYTES);
-    const expectedShaB = computeExpectedSha256(buildPatternBuffer(0xb22de602), SCENARIO_B_SIZE_BYTES);
-    const expectedShaC = computeExpectedSha256(buildPatternBuffer(0xc33ef703), SCENARIO_C_SIZE_BYTES);
-
     // Measure standalone .part preallocation latency on the same volume (512 MiB)
     const preallocProbeMs = await measurePreallocMs(tempRoot, SCENARIO_A_SIZE_BYTES);
 
@@ -861,6 +854,11 @@ async function main() {
     // SCENARIO A: Gigabit Bare-Metal Throughput (512 MiB single unthrottled)
     // ------------------------------------------------------------------------
     console.log('\n[Scenario A] 千兆裸速压测 (512 MiB, unthrottled, threads=64, AIMD=on)...');
+    // Expected SHA-256 is computed per scenario right before it runs, still before the
+    // event-loop monitor is enabled, so synchronous hashing never taints coordinator UI
+    // measurement nor burns ~0.6s of CPU (scenario B/C hashes) immediately before A.
+    console.log('Preparing deterministic payload checksum for Scenario A...');
+    const expectedShaA = computeExpectedSha256(buildPatternBuffer(0xa11ce501), SCENARIO_A_SIZE_BYTES);
     engineProc.updateSettings({
       defaultThreads: 64,
       speedLimitBps: 0,
@@ -908,6 +906,18 @@ async function main() {
     const shaPassA = actualShaA === expectedShaA && fileStatA?.size === SCENARIO_A_SIZE_BYTES;
     const speedPassA = throughputMiBsA >= SCENARIO_A_MIN_MIB_S;
     const passA = runA.finalSnapshot.status === 'completed' && shaPassA && speedPassA;
+    const phaseAt = (status) => runA.statusTimeline.find((entry) => entry.status === status)?.atMs;
+    const downloadingAtA = phaseAt('downloading');
+    const mergingAtA = phaseAt('merging');
+    const completedAtA = phaseAt('completed');
+    const downloadPhaseMsA =
+      downloadingAtA !== undefined && mergingAtA !== undefined
+        ? round2(mergingAtA - downloadingAtA)
+        : null;
+    const finalizePhaseMsA =
+      mergingAtA !== undefined && completedAtA !== undefined
+        ? round2(completedAtA - mergingAtA)
+        : null;
 
     const scenarioAReport = {
       name: 'Scenario A - 千兆裸速压测 (512 MiB)',
@@ -918,6 +928,8 @@ async function main() {
       throughputMbps: round2(throughputMbpsA),
       preallocMs: preallocProbeMs,
       probeToDownloadMs: runA.probeToDownloadMs,
+      downloadPhaseMs: downloadPhaseMsA,
+      finalizePhaseMs: finalizePhaseMsA,
       writeP95Ms: logA.maxWriteP95Ms || logA.lastWriteP95Ms,
       peakTargetThreads: Math.max(runA.peakTargetThreads, logA.maxTargetThreads),
       peakLiveStreams: Math.max(runA.peakLiveStreams, statsA[0]?.peakActiveConns ?? 0),
@@ -928,7 +940,8 @@ async function main() {
     };
     console.log(
       `  -> ${passA ? 'PASS' : 'FAIL'} | ${scenarioAReport.throughputMiBs} MiB/s (${scenarioAReport.throughputMbps} Mbps) | ` +
-        `elapsed=${scenarioAReport.elapsedMs}ms | prealloc=${scenarioAReport.preallocMs}ms | ` +
+        `elapsed=${scenarioAReport.elapsedMs}ms (download=${scenarioAReport.downloadPhaseMs}ms, finalize=${scenarioAReport.finalizePhaseMs}ms) | ` +
+        `prealloc=${scenarioAReport.preallocMs}ms | ` +
         `writeP95=${scenarioAReport.writeP95Ms}ms | peakThreads=${scenarioAReport.peakTargetThreads} | SHA-256=${shaPassA ? 'PASS' : 'FAIL'}`
     );
 
@@ -938,6 +951,8 @@ async function main() {
     console.log(
       `\n[Scenario B] 单连接限速 (8 MiB/s) + 3 镜像节点聚合 (${SCENARIO_B_SIZE_BYTES / MIB} MiB, threads=64, AIMD=on)...`
     );
+    console.log('Preparing deterministic payload checksum for Scenario B...');
+    const expectedShaB = computeExpectedSha256(buildPatternBuffer(0xb22de602), SCENARIO_B_SIZE_BYTES);
     engineProc.updateSettings({
       defaultThreads: 64,
       speedLimitBps: 0,
@@ -1026,6 +1041,8 @@ async function main() {
     console.log(
       `\n[Scenario C] 高并发 429 / 并发型 403 风控注入 (${SCENARIO_C_SIZE_BYTES / MIB} MiB, cap=${SCENARIO_C_MAX_ACTIVE_CONNS}, threads=48, AIMD=on)...`
     );
+    console.log('Preparing deterministic payload checksum for Scenario C...');
+    const expectedShaC = computeExpectedSha256(buildPatternBuffer(0xc33ef703), SCENARIO_C_SIZE_BYTES);
     engineProc.updateSettings({
       defaultThreads: 48,
       speedLimitBps: 0,

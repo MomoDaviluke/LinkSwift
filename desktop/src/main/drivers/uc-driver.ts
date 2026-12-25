@@ -27,6 +27,10 @@ const UC_SORT_URL = 'https://pc-api.uc.cn/1/clouddrive/file/sort';
 const UC_SEARCH_URL = 'https://pc-api.uc.cn/1/clouddrive/file/search';
 const UC_DOWNLOAD_URL =
   'https://pc-api.uc.cn/1/clouddrive/file/download?pr=UCBrowser&fr=pc&sys=win32&ve=1.8.8';
+// Parity note (verified against the userscript's `$uc.api`): UC's download request body is only
+// `{ fids }` with UA/Sec-Ch-Ua headers, unlike Quark's `{ fids, speedup_session, token }` and
+// `acquire_dl_token` call. Do not copy Quark-only fields or assume UC `sp=` semantics without a
+// real UC account capture.
 
 const ALLOWED_UC_DL_HOST_SUFFIXES = [
   '.uc.cn',

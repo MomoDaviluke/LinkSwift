@@ -30,6 +30,7 @@ describe('pan acceleration policies', () => {
     expect(PAN_ACCELERATION_POLICIES.quark.threads).toBe(48);
     expect(PAN_ACCELERATION_POLICIES.aliyun.referer).toBe('https://www.alipan.com/');
     expect(PAN_ACCELERATION_POLICIES.uc.extraHeaders?.['Sec-Ch-Ua']).toContain('Chromium');
+    expect(PAN_ACCELERATION_POLICIES.uc.threads).toBe(48);
     expect(PAN_ACCELERATION_POLICIES.guangya.threads).toBe(24);
     expect(PAN_ACCELERATION_POLICIES.lanzou.threads).toBe(16);
     expect(getPanDownloadUserAgent('baidu')).toBe('pan.baidu.com');
@@ -64,6 +65,9 @@ describe('pan acceleration policies', () => {
   it('uses the larger of configured default and pan target unless the task pins threads', () => {
     expect(applyPanAcceleration({ url: 'https://example.test/a', panId: 'baidu' }, 8).threads).toBe(32);
     expect(applyPanAcceleration({ url: 'https://example.test/a', panId: 'quark' }, 12).threads).toBe(48);
+    expect(applyPanAcceleration({ url: 'https://example.test/a', panId: 'uc' }, 12).threads).toBe(48);
+    expect(applyPanAcceleration({ url: 'https://example.test/a', panId: 'uc' }, 64).threads).toBe(64);
+    expect(applyPanAcceleration({ url: 'https://example.test/a', panId: 'uc', threads: 8 }, 12).threads).toBe(8);
     expect(applyPanAcceleration({ url: 'https://example.test/a', panId: 'quark' }, 64).threads).toBe(64);
     expect(applyPanAcceleration({ url: 'https://example.test/a', panId: 'quark' }, 96).threads).toBe(64);
     expect(applyPanAcceleration({ url: 'https://example.test/a', panId: 'baidu', threads: 4 }, 8).threads).toBe(4);

@@ -375,4 +375,27 @@ describe('server speed-cap diagnostics', () => {
     expect(info!.perStreamKbps).toBe(100);
     expect(info!.label).toBe('疑似单流限速（sp=100）');
   });
+
+  it('keeps the speed-cap hint generic and does not assume UC sp= semantics before real-account capture', () => {
+    const quarkInfo = detectServerSpeedCap({
+      panId: 'quark',
+      url: 'https://dl-pc-zb.drive.quark.cn/file?sp=100',
+      threads: 48,
+      throttleCount: 0
+    });
+    expect(quarkInfo).not.toBeNull();
+    expect(quarkInfo!.hint).toBe(
+      '该链接带有 sp 参数，可能限制单连接速度。实际速度请参考传输中的连接数和单连接均速。'
+    );
+    expect(quarkInfo!.hint).not.toContain('夸克');
+
+    expect(
+      detectServerSpeedCap({
+        panId: 'uc',
+        url: 'https://dl-pc.drive.uc.cn/file?sp=100',
+        threads: 48,
+        throttleCount: 0
+      })
+    ).toBeNull();
+  });
 });

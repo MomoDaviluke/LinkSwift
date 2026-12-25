@@ -1,8 +1,9 @@
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { DriverAuthStore } from '../../src/main/store/driver-auth-store';
+import { resetSecretFallbackWarnings } from '../../src/main/store/secret-codec';
 import type { SecretCipher } from '../../src/main/store/webdav-store';
 
 const tempDirs: string[] = [];
@@ -79,6 +80,27 @@ describe('DriverAuthStore', () => {
     });
   });
 
+  it('warns once with a de-identified message when encryption is unavailable', async () => {
+    resetSecretFallbackWarnings();
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    try {
+      const filePath = createTempFile();
+      const store = new DriverAuthStore(filePath, createMockCipher(false));
+      await store.setRecord('aliyun', { accessToken: 'driver-fallback-token-one' });
+      await store.setRecord('pan123', { authorToken: 'driver-fallback-token-two' });
+      await store.flush();
+
+      expect(warn).toHaveBeenCalledTimes(1);
+      const message = String(warn.mock.calls[0][0]);
+      expect(message).toContain('driver-auth.json');
+      expect(message).not.toContain('driver-fallback-token-one');
+      expect(message).not.toContain('driver-fallback-token-two');
+    } finally {
+      warn.mockRestore();
+      resetSecretFallbackWarnings();
+    }
+  });
+
   it('returns null/false when encrypted record cannot be decrypted', async () => {
     const filePath = createTempFile();
     const writer = new DriverAuthStore(filePath, createMockCipher(true));
@@ -147,5 +169,25 @@ describe('DriverAuthStore', () => {
 
     const reloaded = new DriverAuthStore(filePath);
     expect(reloaded.hasRecord('guangya')).toBe(false);
+  });
+
+  it('upgrades legacy plain: fallback records to enc: on load when encryption becomes available', async () => {
+    const filePath = createTempFile();
+    const record = { accessToken: 'driver-legacy-token', tokenType: 'Bearer' };
+    const plainValue = `plain:${Buffer.from(JSON.stringify(record), 'utf8').toString('base64')}`;
+    writeFileSync(filePath, JSON.stringify({ aliyun: plainValue }), 'utf8');
+
+    const cipher = createMockCipher(true);
+    const store = new DriverAuthStore(filePath, cipher);
+    expect(store.getRecord('aliyun')).toEqual(record);
+    await store.flush();
+
+    const rawDisk = readFileSync(filePath, 'utf8');
+    expect(rawDisk).not.toContain('plain:');
+    const parsed = JSON.parse(rawDisk) as Record<string, string>;
+    expect(parsed.aliyun.startsWith('enc:')).toBe(true);
+
+    const reloaded = new DriverAuthStore(filePath, cipher);
+    expect(reloaded.getRecord('aliyun')).toEqual(record);
   });
 });

@@ -18,6 +18,12 @@ export interface ServerSpeedCapInfo {
 }
 
 const SERVER_SPEED_CAP_SP_PATTERN = /^[1-9]\d{0,4}$/;
+// Only pans whose `sp=<kbps>` query parameter has been verified to mean per-stream speed capping
+// are checked here. UC shares the Quark API family, but whether UC download URLs carry the same
+// `sp=` semantics still needs a real UC account capture, so it stays opt-in rather than guessed.
+const SERVER_SPEED_CAP_PANS = new Set<DownloadTaskSnapshot['panId']>(['quark']);
+const SERVER_SPEED_CAP_HINT =
+  '该链接带有 sp 参数，可能限制单连接速度。实际速度请参考传输中的连接数和单连接均速。';
 
 function extractServerSpeedCapKbps(rawUrl?: string): number | null {
   if (typeof rawUrl !== 'string') return null;
@@ -36,14 +42,14 @@ function extractServerSpeedCapKbps(rawUrl?: string): number | null {
 export function detectServerSpeedCap(
   task: Pick<DownloadTaskSnapshot, 'panId' | 'url' | 'finalUrl' | 'threads' | 'throttleCount'>
 ): ServerSpeedCapInfo | null {
-  if (task.panId !== 'quark') return null;
+  if (!task.panId || !SERVER_SPEED_CAP_PANS.has(task.panId)) return null;
   const perStreamKbps =
     extractServerSpeedCapKbps(task.url) ?? extractServerSpeedCapKbps(task.finalUrl);
   if (perStreamKbps === null) return null;
   return {
     perStreamKbps,
     label: `疑似单流限速（sp=${perStreamKbps}）`,
-    hint: '夸克链接带有 sp 参数，可能限制单连接速度。实际速度请参考传输中的连接数和单连接均速。'
+    hint: SERVER_SPEED_CAP_HINT
   };
 }
 
