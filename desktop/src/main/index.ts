@@ -71,6 +71,7 @@ import { GMStore } from './store/gm-store';
 import { ResourceLedgerStore } from './store/resource-ledger';
 import type { SecretCipher } from './store/secret-codec';
 import { WebDavMountStore } from './store/webdav-store';
+import { UpdateChecker, type UpdateFetchResponse } from './update-checker';
 
 // Minimal 16x16 indigo PNG fallback when resources/icon.png is not yet generated
 const FALLBACK_TRAY_ICON_DATA_URL =
@@ -101,6 +102,7 @@ let refreshCoordinator: LinkRefreshCoordinator | null = null;
 let gmXhrService: GmXhrService | null = null;
 let viewManager: PanViewManager | null = null;
 let ipcHandle: IpcBridgeHandle | null = null;
+let updateChecker: UpdateChecker | null = null;
 let powerSaveBlockerId: number | null = null;
 const prevTaskStatuses = new Map<string, DownloadStatus>();
 let taskStatusesSeeded = false;
@@ -809,6 +811,14 @@ function ensureCoreServices(): void {
 
   gmXhrService = new GmXhrService(panCookieBridge);
 
+  // Keep one checker for the whole app lifetime so its 10-minute in-memory
+  // cache survives main-window close/recreate cycles.
+  updateChecker = new UpdateChecker({
+    currentVersion: app.getVersion(),
+    fetchImpl: (url, init) =>
+      net.fetch(url, init) as unknown as Promise<UpdateFetchResponse>
+  });
+
   createTray();
   clipboardWatcher.start();
 }
@@ -904,6 +914,7 @@ function createMainWindow(): void {
     driverRegistry: driverRegistry!,
     webdavMountStore: webdavMountStore!,
     authWindowManager: authWindowManager!,
+    updateChecker: updateChecker!,
     onWebDavMountsChanged: syncWebDavDrivers,
     webDavFetch: (url, init) => net.fetch(url, init),
     sendToast,

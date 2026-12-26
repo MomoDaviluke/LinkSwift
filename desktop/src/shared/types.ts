@@ -462,6 +462,70 @@ export interface NativeDownloadBatchResult {
   failed: Array<{ name: string; error: string }>;
 }
 
+export type NativeFolderTruncationReason = 'max-files' | 'max-depth' | 'max-pages';
+
+export interface NativeFolderDownloadInput {
+  driverId: string;
+  entry: NativeFileEntry;
+  /** Optional absolute target root folder. Defaults to `<downloadDir>/<folder name>`. */
+  saveDir?: string;
+  /** Renderer-generated job id used to correlate progress events and cancellation. */
+  jobId?: string;
+  maxDepth?: number;
+  maxFiles?: number;
+  maxPagesPerDir?: number;
+}
+
+export interface NativeFolderDownloadProgress {
+  jobId: string;
+  phase: 'expanding' | 'enqueueing';
+  visitedDirs: number;
+  filesFound: number;
+  enqueued: number;
+  totalFiles: number;
+}
+
+export interface NativeFolderDownloadResult {
+  jobId: string;
+  rootName: string;
+  saveDir?: string;
+  totalFiles: number;
+  totalBytes: number;
+  dirsVisited: number;
+  emptyDirs: number;
+  skippedDirs: number;
+  skippedByCycle: number;
+  skippedByDepth: number;
+  skippedByFileLimit: number;
+  truncated: boolean;
+  truncationReasons: NativeFolderTruncationReason[];
+  warnings: string[];
+  enqueued: number;
+  failed: Array<{ name: string; error: string }>;
+  canceled: boolean;
+}
+
+export type UpdateCheckStatus =
+  | 'update-available'
+  | 'up-to-date'
+  | 'no-release'
+  | 'rate-limited'
+  | 'error';
+
+export interface UpdateCheckResult {
+  status: UpdateCheckStatus;
+  currentVersion: string;
+  latestVersion?: string;
+  releaseName?: string;
+  releaseNotes?: string;
+  releaseUrl?: string;
+  downloadUrl?: string;
+  publishedAt?: string;
+  checkedAt: number;
+  fromCache: boolean;
+  message: string;
+}
+
 export interface BackupExportResult {
   canceled: boolean;
   filePath?: string;
@@ -565,6 +629,8 @@ export interface DesktopApi {
       driverId: string,
       entries: NativeFileEntry[]
     ): Promise<NativeDownloadBatchResult>;
+    downloadFolder(input: NativeFolderDownloadInput): Promise<NativeFolderDownloadResult>;
+    cancelFolderDownload(jobId: string): Promise<boolean>;
   };
   webdav: {
     listMounts(): Promise<WebDavMountPublic[]>;
@@ -572,10 +638,15 @@ export interface DesktopApi {
     removeMount(id: string): Promise<boolean>;
     testMount(input: WebDavMountInput): Promise<WebDavTestResult>;
   };
+  update: {
+    check(forceRefresh?: boolean): Promise<UpdateCheckResult>;
+    openRelease(url: string): Promise<boolean>;
+  };
   onTelemetry(cb: (payload: DownloadTelemetryPayload) => void): Unsubscribe;
   onPanStateChanged(cb: (state: PanViewState) => void): Unsubscribe;
   onToast(cb: (toast: ToastMessage) => void): Unsubscribe;
   onOpenCommandPalette(cb: () => void): Unsubscribe;
   onClipboardLink(cb: (event: ClipboardLinkEvent) => void): Unsubscribe;
   onConfigChanged(cb: (config: AppConfig) => void): Unsubscribe;
+  onFolderDownloadProgress(cb: (progress: NativeFolderDownloadProgress) => void): Unsubscribe;
 }

@@ -4,6 +4,7 @@ import {
   ArrowUp,
   CheckCircle2,
   Download,
+  ExternalLink,
   Eye,
   EyeOff,
   FolderOpen,
@@ -11,11 +12,13 @@ import {
   HardDrive,
   Info,
   Layers,
+  Loader2,
   MemoryStick,
   Monitor,
   Moon,
   Pencil,
   Plus,
+  RefreshCw,
   RotateCcw,
   Save,
   Send,
@@ -47,6 +50,7 @@ import type {
   PanRuntimeStats,
   StartupViewMode,
   ThemeMode,
+  UpdateCheckResult,
   WebDavMountPublic
 } from '../../shared/types';
 import {
@@ -121,8 +125,11 @@ export function SettingsView({
   const [addingSite, setAddingSite] = useState(false);
   const [backupBusy, setBackupBusy] = useState<'export' | 'import' | null>(null);
   const [backupStatus, setBackupStatus] = useState<{ ok: boolean; text: string } | null>(null);
+  const [updateBusy, setUpdateBusy] = useState(false);
+  const [updateResult, setUpdateResult] = useState<UpdateCheckResult | null>(null);
   const [importSyncTick, setImportSyncTick] = useState(0);
   const mountedRef = useRef(true);
+  const updateBusyRef = useRef(false);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -241,6 +248,61 @@ export function SettingsView({
     const chosen = await onSelectDirectory(config.downloadDir);
     if (chosen) {
       await onUpdateConfig({ downloadDir: chosen });
+    }
+  };
+
+  const handleCheckUpdates = async () => {
+    const api = window.linkswift?.update;
+    if (!api || updateBusyRef.current) return;
+    updateBusyRef.current = true;
+    setUpdateBusy(true);
+    try {
+      const result = await api.check(true);
+      if (mountedRef.current) {
+        setUpdateResult(result);
+      }
+    } catch (err) {
+      if (mountedRef.current) {
+        setUpdateResult({
+          status: 'error',
+          currentVersion: versionInfo?.appVersion ?? '2.0.0',
+          checkedAt: Date.now(),
+          fromCache: false,
+          message:
+            err instanceof Error && err.message.trim()
+              ? err.message
+              : '检查更新失败，请稍后重试'
+        });
+      }
+    } finally {
+      updateBusyRef.current = false;
+      if (mountedRef.current) {
+        setUpdateBusy(false);
+      }
+    }
+  };
+
+  const handleOpenUpdateRelease = async (url: string) => {
+    const api = window.linkswift?.update;
+    if (!api) return;
+    try {
+      const opened = await api.openRelease(url);
+      if (!opened && mountedRef.current) {
+        setUpdateResult((prev) =>
+          prev
+            ? {
+                ...prev,
+                message: '更新链接未通过安全校验或无法打开，请手动访问 GitHub Releases'
+              }
+            : prev
+        );
+      }
+    } catch {
+      if (mountedRef.current) {
+        setUpdateResult((prev) =>
+          prev ? { ...prev, message: '无法打开浏览器，请检查系统默认浏览器设置' } : prev
+        );
+      }
     }
   };
 
@@ -1785,6 +1847,132 @@ export function SettingsView({
               <span className="about-k">Node.js 运行时</span>
               <span className="about-v">v{versionInfo?.nodeVersion ?? '—'}</span>
             </div>
+          </div>
+
+          <div className="settings-subcard update-check-card">
+            <div className="toolbar-row">
+              <div>
+                <div className="setting-label">应用内更新检查</div>
+                <div className="setting-help">
+                  从 GitHub Releases 获取最新版本信息，由你确认后前往 GitHub 下载；不会静默下载或自动覆盖当前程序
+                </div>
+              </div>
+              <div className="toolbar-actions">
+                <button
+                  type="button"
+                  className="btn-cta"
+                  disabled={updateBusy}
+                  onClick={() => void handleCheckUpdates()}
+                >
+                  {updateBusy ? (
+                    <Loader2 size={13} className="spin-loop" />
+                  ) : (
+                    <RefreshCw size={13} />
+                  )}
+                  <span>{updateBusy ? '正在检查…' : '检查更新'}</span>
+                </button>
+              </div>
+            </div>
+
+            {updateResult && (
+              <div className={`update-result is-${updateResult.status}`}>
+                <div className="update-result-head">
+                  <div className="update-version-line">
+                    <span className="update-version-pill">
+                      当前版本 v{updateResult.currentVersion || (versionInfo?.appVersion ?? '2.0.0')}
+                    </span>
+                    {updateResult.latestVersion && (
+                      <span
+                        className={`update-version-pill${
+                          updateResult.status === 'update-available' ? ' is-new' : ''
+                        }`}
+                      >
+                        最新版本 v{updateResult.latestVersion}
+                      </span>
+                    )}
+                  </div>
+                  {updateResult.fromCache && <span className="status-chip muted">10 分钟内缓存</span>}
+                </div>
+
+                <div
+                  className={`update-message${
+                    updateResult.status === 'update-available' ? ' has-update' : ''
+                  }`}
+                >
+                  {updateResult.status === 'update-available' ? (
+                    <CheckCircle2 size={14} />
+                  ) : updateResult.status === 'error' || updateResult.status === 'rate-limited' ? (
+                    <XCircle size={14} />
+                  ) : (
+                    <CheckCircle2 size={14} />
+                  )}
+                  <span>{updateResult.message}</span>
+                </div>
+
+                {updateResult.releaseName && (
+                  <div className="update-release-name">{updateResult.releaseName}</div>
+                )}
+
+                {updateResult.releaseNotes && (
+                  <pre className="update-notes" aria-label="更新日志摘要">
+                    {updateResult.releaseNotes}
+                  </pre>
+                )}
+
+                {updateResult.status === 'update-available' &&
+                  (updateResult.releaseUrl || updateResult.downloadUrl) && (
+                    <div className="update-actions">
+                      {updateResult.releaseUrl && (
+                        <button
+                          type="button"
+                          className="btn-cta"
+                          onClick={() => {
+                            if (updateResult.releaseUrl) {
+                              void handleOpenUpdateRelease(updateResult.releaseUrl);
+                            }
+                          }}
+                        >
+                          <ExternalLink size={13} />
+                          <span>去 GitHub 查看 Release</span>
+                        </button>
+                      )}
+                      {updateResult.downloadUrl && (
+                        <button
+                          type="button"
+                          className="btn-soft"
+                          onClick={() => {
+                            if (updateResult.downloadUrl) {
+                              void handleOpenUpdateRelease(updateResult.downloadUrl);
+                            }
+                          }}
+                        >
+                          <Download size={13} />
+                          <span>打开安装包下载链接</span>
+                        </button>
+                      )}
+                    </div>
+                  )}
+
+                {updateResult.status === 'update-available' &&
+                  !updateResult.releaseUrl &&
+                  !updateResult.downloadUrl && (
+                    <div className="update-actions">
+                      <button
+                        type="button"
+                        className="btn-soft"
+                        onClick={() =>
+                          void handleOpenUpdateRelease(
+                            'https://github.com/MomoDaviluke/LinkSwift/releases'
+                          )
+                        }
+                      >
+                        <ExternalLink size={13} />
+                        <span>前往 GitHub Releases 手动查看</span>
+                      </button>
+                    </div>
+                  )}
+              </div>
+            )}
           </div>
 
           <div className="license-note">

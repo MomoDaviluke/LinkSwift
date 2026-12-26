@@ -1,6 +1,28 @@
 import { describe, expect, it, vi } from 'vitest';
 import type { NativeBreadcrumb, NativeFileEntry } from '../../src/shared/types';
 
+interface FolderJobStateLike {
+  jobId: string;
+  entryId: string;
+  folderName: string;
+  phase: 'expanding' | 'enqueueing';
+  visitedDirs: number;
+  filesFound: number;
+  enqueued: number;
+  totalFiles: number;
+}
+
+type FolderJobMapLike = Record<string, FolderJobStateLike>;
+
+interface FolderProgressLike {
+  jobId: string;
+  phase: 'expanding' | 'enqueueing';
+  visitedDirs: number;
+  filesFound: number;
+  enqueued: number;
+  totalFiles: number;
+}
+
 interface WebDavDraft {
   name: string;
   baseUrl: string;
@@ -21,6 +43,9 @@ const {
   pushDirBreadcrumb,
   popBreadcrumbTo,
   mergePaginatedEntries,
+  upsertFolderJob,
+  updateFolderJobProgress,
+  removeFolderJob,
   validateWebDavDraft
 } = await vi.importActual<{
   driverUsesDirId: (driverId: string) => boolean;
@@ -41,6 +66,12 @@ const {
     existing: readonly NativeFileEntry[],
     incoming: readonly NativeFileEntry[]
   ) => NativeFileEntry[];
+  upsertFolderJob: (jobs: FolderJobMapLike, job: FolderJobStateLike) => FolderJobMapLike;
+  updateFolderJobProgress: (
+    jobs: FolderJobMapLike,
+    progress: FolderProgressLike
+  ) => FolderJobMapLike;
+  removeFolderJob: (jobs: FolderJobMapLike, jobId: string) => FolderJobMapLike;
   validateWebDavDraft: (draft: WebDavDraft) => string | null;
 }>('../../src/renderer/nativeDriveHelpers');
 
@@ -252,5 +283,95 @@ describe('validateWebDavDraft', () => {
         hasExistingPassword: true
       })
     ).toBeNull();
+  });
+});
+
+describe('folder job map helpers (multi-job cancellation safety)', () => {
+  function makeJob(jobId: string, folderName: string): FolderJobStateLike {
+    return {
+      jobId,
+      entryId: `entry-${jobId}`,
+      folderName,
+      phase: 'expanding',
+      visitedDirs: 0,
+      filesFound: 0,
+      enqueued: 0,
+      totalFiles: 0
+    };
+  }
+
+  it('keeps concurrent folder jobs independently addressable by jobId', () => {
+    let jobs: FolderJobMapLike = {};
+    jobs = upsertFolderJob(jobs, makeJob('job-a', 'Photos'));
+    jobs = upsertFolderJob(jobs, makeJob('job-b', 'Videos'));
+    expect(Object.keys(jobs).sort()).toEqual(['job-a', 'job-b']);
+    expect(jobs['job-a'].folderName).toBe('Photos');
+    expect(jobs['job-b'].folderName).toBe('Videos');
+
+    jobs = updateFolderJobProgress(jobs, {
+      jobId: 'job-a',
+      phase: 'enqueueing',
+      visitedDirs: 4,
+      filesFound: 9,
+      enqueued: 6,
+      totalFiles: 9
+    });
+    expect(jobs['job-a']).toMatchObject({
+      phase: 'enqueueing',
+      visitedDirs: 4,
+      filesFound: 9,
+      enqueued: 6,
+      totalFiles: 9
+    });
+    // Progress for job A must never overwrite job B's independent banner/cancel entry.
+    expect(jobs['job-b']).toMatchObject({
+      phase: 'expanding',
+      visitedDirs: 0,
+      filesFound: 0,
+      folderName: 'Videos'
+    });
+
+    const updatedForB = updateFolderJobProgress(jobs, {
+      jobId: 'job-b',
+      phase: 'expanding',
+      visitedDirs: 2,
+      filesFound: 3,
+      enqueued: 0,
+      totalFiles: 3
+    });
+    expect(updatedForB['job-b']).toMatchObject({ visitedDirs: 2, filesFound: 3 });
+    expect(updatedForB['job-a']).toMatchObject({ phase: 'enqueueing', enqueued: 6 });
+
+    // Settling job A only removes job A; job B stays cancellable through its own jobId.
+    jobs = removeFolderJob(updatedForB, 'job-a');
+    expect(Object.keys(jobs)).toEqual(['job-b']);
+    expect(jobs['job-b'].folderName).toBe('Videos');
+
+    // A stale progress event for the finished job cannot resurrect or mutate the map.
+    const staleSnapshot = jobs;
+    const afterStale = updateFolderJobProgress(staleSnapshot, {
+      jobId: 'job-a',
+      phase: 'enqueueing',
+      visitedDirs: 5,
+      filesFound: 10,
+      enqueued: 10,
+      totalFiles: 10
+    });
+    expect(afterStale).toBe(staleSnapshot);
+    expect(Object.keys(afterStale)).toEqual(['job-b']);
+    expect(removeFolderJob(jobs, 'missing-job')).toBe(jobs);
+  });
+
+  it('allows two concurrent jobs to be cancelled independently by jobId', () => {
+    let jobs: FolderJobMapLike = {};
+    jobs = upsertFolderJob(jobs, makeJob('job-1', 'One'));
+    jobs = upsertFolderJob(jobs, makeJob('job-2', 'Two'));
+
+    jobs = removeFolderJob(jobs, 'job-1');
+    expect(Object.keys(jobs)).toEqual(['job-2']);
+    expect(jobs['job-2'].jobId).toBe('job-2');
+
+    jobs = removeFolderJob(jobs, 'job-2');
+    expect(jobs).toEqual({});
   });
 });

@@ -19,6 +19,9 @@ import type {
   ExternalTestResult,
   NativeDownloadBatchResult,
   NativeFileEntry,
+  NativeFolderDownloadInput,
+  NativeFolderDownloadProgress,
+  NativeFolderDownloadResult,
   NativeListDirOptions,
   NativeListDirResult,
   NativeShareResolveResult,
@@ -32,6 +35,7 @@ import type {
   ResourceLedgerUpsertInput,
   ToastMessage,
   Unsubscribe,
+  UpdateCheckResult,
   UpdateTaskUrlInput,
   WebDavMountInput,
   WebDavMountPublic,
@@ -154,7 +158,17 @@ const api: DesktopApi = {
       driverId: string,
       entries: NativeFileEntry[]
     ): Promise<NativeDownloadBatchResult> =>
-      ipcRenderer.invoke('driver:download-entries', driverId, entries)
+      ipcRenderer.invoke('driver:download-entries', driverId, entries),
+    downloadFolder: (input: NativeFolderDownloadInput): Promise<NativeFolderDownloadResult> =>
+      ipcRenderer.invoke('driver:download-folder', input.driverId, input.entry, {
+        ...(input.saveDir !== undefined ? { saveDir: input.saveDir } : {}),
+        ...(input.jobId !== undefined ? { jobId: input.jobId } : {}),
+        ...(input.maxDepth !== undefined ? { maxDepth: input.maxDepth } : {}),
+        ...(input.maxFiles !== undefined ? { maxFiles: input.maxFiles } : {}),
+        ...(input.maxPagesPerDir !== undefined ? { maxPagesPerDir: input.maxPagesPerDir } : {})
+      }),
+    cancelFolderDownload: (jobId: string): Promise<boolean> =>
+      ipcRenderer.invoke('driver:cancel-folder-download', jobId)
   },
   webdav: {
     listMounts: (): Promise<WebDavMountPublic[]> => ipcRenderer.invoke('webdav:list-mounts'),
@@ -163,6 +177,12 @@ const api: DesktopApi = {
     removeMount: (id: string): Promise<boolean> => ipcRenderer.invoke('webdav:remove-mount', id),
     testMount: (input: WebDavMountInput): Promise<WebDavTestResult> =>
       ipcRenderer.invoke('webdav:test-mount', input)
+  },
+  update: {
+    check: (forceRefresh?: boolean): Promise<UpdateCheckResult> =>
+      ipcRenderer.invoke('update:check', forceRefresh === true),
+    openRelease: (url: string): Promise<boolean> =>
+      ipcRenderer.invoke('update:open-release', url)
   },
   onTelemetry: (cb: (payload: DownloadTelemetryPayload) => void): Unsubscribe =>
     subscribeChannel('download:telemetry', cb),
@@ -181,7 +201,9 @@ const api: DesktopApi = {
   onClipboardLink: (cb: (event: ClipboardLinkEvent) => void): Unsubscribe =>
     subscribeChannel('clipboard:link-detected', cb),
   onConfigChanged: (cb: (config: AppConfig) => void): Unsubscribe =>
-    subscribeChannel('app:config-changed', cb)
+    subscribeChannel('app:config-changed', cb),
+  onFolderDownloadProgress: (cb: (progress: NativeFolderDownloadProgress) => void): Unsubscribe =>
+    subscribeChannel('driver:folder-download-progress', cb)
 };
 
 contextBridge.exposeInMainWorld('linkswift', api);

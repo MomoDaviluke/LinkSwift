@@ -1,4 +1,8 @@
-import type { NativeBreadcrumb, NativeFileEntry } from '../shared/types';
+import type {
+  NativeBreadcrumb,
+  NativeFileEntry,
+  NativeFolderDownloadProgress
+} from '../shared/types';
 
 const MAX_WEBDAV_NAME_LENGTH = 48;
 const MAX_WEBDAV_URL_LENGTH = 2048;
@@ -130,6 +134,56 @@ export function mergePaginatedEntries(
     merged.push(item);
   }
   return merged;
+}
+
+export interface FolderJobState {
+  jobId: string;
+  entryId: string;
+  folderName: string;
+  phase: 'expanding' | 'enqueueing';
+  visitedDirs: number;
+  filesFound: number;
+  enqueued: number;
+  totalFiles: number;
+}
+
+export type FolderJobMap = Record<string, FolderJobState>;
+
+/** Registers a folder download job keyed by jobId so concurrent jobs never overwrite each other. */
+export function upsertFolderJob(jobs: FolderJobMap, job: FolderJobState): FolderJobMap {
+  return { ...jobs, [job.jobId]: job };
+}
+
+/** Applies a progress event to the matching job only; stale events for unknown jobs are ignored. */
+export function updateFolderJobProgress(
+  jobs: FolderJobMap,
+  progress: NativeFolderDownloadProgress
+): FolderJobMap {
+  const current = jobs[progress.jobId];
+  if (!current) {
+    return jobs;
+  }
+  return {
+    ...jobs,
+    [progress.jobId]: {
+      ...current,
+      phase: progress.phase,
+      visitedDirs: progress.visitedDirs,
+      filesFound: progress.filesFound,
+      enqueued: progress.enqueued,
+      totalFiles: progress.totalFiles
+    }
+  };
+}
+
+/** Removes only the settled job, leaving every other in-flight folder job untouched. */
+export function removeFolderJob(jobs: FolderJobMap, jobId: string): FolderJobMap {
+  if (!jobs[jobId]) {
+    return jobs;
+  }
+  const next = { ...jobs };
+  delete next[jobId];
+  return next;
 }
 
 function isUnsafeDecodedSegment(segment: string): boolean {

@@ -3874,3 +3874,177 @@ textarea {
     width: 130px;
   }
 }
+
+/* ==================== NATIVE FOLDER RECURSIVE DOWNLOAD ==================== */
+.nd-row-act-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: nowrap;
+}
+
+.nd-folder-banner {
+  flex-shrink: 0;
+  margin: 12px 18px 0;
+  padding: 10px 13px;
+  border-radius: 10px;
+  border: 1px solid var(--hairline);
+  background: var(--canvas-subtle);
+  color: var(--ink-2);
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  font-size: 12.3px;
+}
+
+.nd-folder-banner.is-busy {
+  background: var(--accent-soft);
+  border-color: var(--accent-border);
+  color: var(--accent-ink);
+}
+
+.nd-folder-banner.is-ok {
+  background: var(--ok-soft);
+  border-color: color-mix(in srgb, var(--ok) 24%, transparent);
+  color: var(--ok);
+}
+
+.nd-folder-banner.is-fail {
+  background: var(--danger-soft);
+  border-color: color-mix(in srgb, var(--danger) 24%, transparent);
+  color: var(--danger);
+}
+
+.nd-folder-banner-text {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  min-width: 0;
+  flex: 1;
+  line-height: 1.45;
+}
+
+.nd-folder-banner-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+
+.nd-folder-warnings {
+  margin: 0;
+  padding-left: 16px;
+  font-size: 11.6px;
+  line-height: 1.5;
+  color: var(--warn);
+}
+
+/* ==================== IN-APP UPDATE CHECKER ==================== */
+.update-check-card {
+  margin-top: 2px;
+}
+
+.update-result {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: var(--canvas-subtle);
+  border: 1px solid var(--hairline);
+  font-size: 12px;
+}
+
+.update-result.is-update-available {
+  border-color: var(--accent-border);
+  background: var(--accent-soft);
+}
+
+.update-result.is-error,
+.update-result.is-rate-limited {
+  border-color: color-mix(in srgb, var(--danger) 24%, transparent);
+  background: var(--danger-soft);
+}
+
+.update-result-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.update-version-line {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.update-version-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: var(--surface-card);
+  border: 1px solid var(--hairline);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--ink);
+}
+
+.update-version-pill.is-new {
+  background: var(--accent-gradient);
+  border-color: transparent;
+  color: #ffffff;
+}
+
+.update-message {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  line-height: 1.45;
+  color: var(--ink-2);
+}
+
+.update-message.has-update {
+  color: var(--accent-ink);
+  font-weight: 600;
+}
+
+.update-result.is-error .update-message,
+.update-result.is-rate-limited .update-message {
+  color: var(--danger);
+}
+
+.update-release-name {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--ink);
+}
+
+.update-notes {
+  margin: 0;
+  padding: 8px 10px;
+  max-height: 168px;
+  overflow: auto;
+  border-radius: 8px;
+  background: var(--surface-card);
+  border: 1px solid var(--hairline);
+  font-family: var(--font-sans);
+  font-size: 11.6px;
+  line-height: 1.55;
+  color: var(--ink-2);
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.update-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}

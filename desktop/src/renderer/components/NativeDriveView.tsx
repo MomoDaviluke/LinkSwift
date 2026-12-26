@@ -3,11 +3,13 @@ import {
   AlertCircle,
   ArrowDown,
   ArrowUp,
+  CheckCircle2,
   ChevronLeft,
   ChevronRight,
   Download,
   File as FileIcon,
   Folder,
+  FolderDown,
   FolderOpen,
   Globe,
   HardDrive,
@@ -40,8 +42,12 @@ import {
   normalizeBreadcrumbDirId,
   popBreadcrumbTo,
   pushDirBreadcrumb,
+  removeFolderJob,
   selectAllDownloadable,
-  toggleEntrySelection
+  toggleEntrySelection,
+  updateFolderJobProgress,
+  upsertFolderJob,
+  type FolderJobMap
 } from '../nativeDriveHelpers';
 
 export interface NativeDriveViewProps {
@@ -135,6 +141,14 @@ export function NativeDriveView({
   const [selectedIds, setSelectedIds] = useState<Set<string>>(() => new Set());
   const [downloadBusyIds, setDownloadBusyIds] = useState<Set<string>>(() => new Set());
   const [batchDownloading, setBatchDownloading] = useState(false);
+  const [folderBusyIds, setFolderBusyIds] = useState<Set<string>>(() => new Set());
+  const [folderJobs, setFolderJobs] = useState<FolderJobMap>({});
+  const [folderResult, setFolderResult] = useState<{
+    folderName: string;
+    ok: boolean;
+    text: string;
+    warnings: string[];
+  } | null>(null);
 
   // Share-resolve mode (e.g. Lanzou)
   const [shareUrl, setShareUrl] = useState('');
@@ -164,6 +178,8 @@ export function NativeDriveView({
   const preSearchBreadcrumbsRef = useRef<NativeBreadcrumb[] | null>(null);
   const sharePwdInputRef = useRef<HTMLInputElement | null>(null);
   const selectAllRef = useRef<HTMLInputElement | null>(null);
+  const folderJobsRef = useRef(folderJobs);
+  folderJobsRef.current = folderJobs;
 
   useEffect(() => {
     mountedRef.current = true;
@@ -171,6 +187,15 @@ export function NativeDriveView({
       mountedRef.current = false;
       reqSeqRef.current += 1;
     };
+  }, []);
+
+  useEffect(() => {
+    const api = window.linkswift;
+    if (!api?.onFolderDownloadProgress) return;
+    return api.onFolderDownloadProgress((progress) => {
+      if (!mountedRef.current) return;
+      setFolderJobs((prev) => updateFolderJobProgress(prev, progress));
+    });
   }, []);
 
   const loadDirectory = useCallback(
@@ -294,6 +319,10 @@ export function NativeDriveView({
     setSelectedIds(new Set());
     setDownloadBusyIds(new Set());
     setBatchDownloading(false);
+    setFolderBusyIds(new Set());
+    setFolderJobs({});
+    folderJobsRef.current = {};
+    setFolderResult(null);
     setSearchInput('');
     setActiveQuery('');
     activeQueryRef.current = '';
@@ -730,6 +759,128 @@ export function NativeDriveView({
     }
   };
 
+  const handleDownloadFolder = async (entry: NativeFileEntry) => {
+    const api = window.linkswift?.driver;
+    if (!api || !entry.isDir || !entry.id || folderBusyIds.has(entry.id)) return;
+    const targetDriverId = driverIdRef.current;
+    const jobId = `fd-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+
+    setFolderBusyIds((prev) => {
+      const next = new Set(prev);
+      next.add(entry.id);
+      return next;
+    });
+    setFolderResult(null);
+    setFolderJobs((prev) =>
+      upsertFolderJob(prev, {
+        jobId,
+        entryId: entry.id,
+        folderName: entry.name,
+        phase: 'expanding',
+        visitedDirs: 0,
+        filesFound: 0,
+        enqueued: 0,
+        totalFiles: 0
+      })
+    );
+
+    try {
+      const result = await api.downloadFolder({
+        driverId: targetDriverId,
+        entry,
+        jobId
+      });
+      if (!mountedRef.current || driverIdRef.current !== targetDriverId) return;
+
+      const warnings = Array.isArray(result.warnings) ? result.warnings : [];
+      if (result.canceled) {
+        const text =
+          result.enqueued > 0
+            ? `已取消「${entry.name}」文件夹下载，已入队 ${result.enqueued} 个文件`
+            : `已取消「${entry.name}」文件夹下载`;
+        setFolderResult({ folderName: entry.name, ok: true, text, warnings });
+        onShowToast({ level: 'info', text });
+        if (result.enqueued > 0) onEnqueued?.();
+      } else if (result.enqueued === 0 && result.failed.length === 0) {
+        const text =
+          result.totalFiles === 0
+            ? `「${entry.name}」是空文件夹，没有可下载的文件`
+            : `「${entry.name}」没有可下载的文件`;
+        setFolderResult({ folderName: entry.name, ok: true, text, warnings });
+        onShowToast({ level: 'info', text });
+      } else if (result.failed.length > 0) {
+        const firstErr = result.failed[0]?.error ?? '部分文件获取直链失败';
+        const summary = `已展开「${entry.name}」共 ${result.totalFiles} 个文件，入队 ${result.enqueued} 项，${result.failed.length} 项失败：${firstErr}`;
+        setFolderResult({
+          folderName: entry.name,
+          ok: result.enqueued > 0,
+          text: summary,
+          warnings
+        });
+        if (result.enqueued > 0) {
+          onShowToast({
+            level: 'info',
+            text: summary,
+            actionLabel: '查看下载',
+            actionRoute: 'downloads'
+          });
+          onEnqueued?.();
+        } else {
+          onShowToast({ level: 'error', text: summary });
+        }
+      } else {
+        const sizeText = result.totalBytes > 0 ? `（${formatBytes(result.totalBytes)}）` : '';
+        const skipText =
+          result.skippedDirs > 0
+            ? `，${result.truncated ? '截断' : '跳过'} ${result.skippedDirs} 个目录`
+            : '';
+        const text = `已展开「${entry.name}」共 ${result.totalFiles} 个文件${sizeText}${skipText}，全部加入下载队列`;
+        setFolderResult({ folderName: entry.name, ok: true, text, warnings });
+        onShowToast({
+          level: 'success',
+          text: `已加入 ${result.enqueued} 项文件夹下载：${entry.name}`,
+          actionLabel: '查看下载',
+          actionRoute: 'downloads'
+        });
+        onEnqueued?.();
+      }
+    } catch (err) {
+      if (!mountedRef.current || driverIdRef.current !== targetDriverId) return;
+      const message = toSafeMessage(err, '展开文件夹失败，请稍后重试');
+      setFolderResult({ folderName: entry.name, ok: false, text: message, warnings: [] });
+      onShowToast({ level: 'error', text: message });
+    } finally {
+      if (mountedRef.current && driverIdRef.current === targetDriverId) {
+        setFolderBusyIds((prev) => {
+          if (!prev.has(entry.id)) return prev;
+          const next = new Set(prev);
+          next.delete(entry.id);
+          return next;
+        });
+        setFolderJobs((prev) => removeFolderJob(prev, jobId));
+      }
+    }
+  };
+
+  const handleCancelFolderDownload = async (jobId: string) => {
+    const active = folderJobsRef.current[jobId];
+    const api = window.linkswift?.driver;
+    if (!active || !api || typeof api.cancelFolderDownload !== 'function') return;
+    try {
+      const canceled = await api.cancelFolderDownload(jobId);
+      if (!canceled && mountedRef.current) {
+        setFolderResult({
+          folderName: active.folderName,
+          ok: true,
+          text: `「${active.folderName}」的展开任务已完成或无需取消`,
+          warnings: []
+        });
+      }
+    } catch {
+      // Best effort: the pending downloadFolder promise still reports the final state.
+    }
+  };
+
   const handleResolveShare = async () => {
     const rawInput = shareUrl.trim();
     if (!rawInput || resolvingShare) return;
@@ -1125,6 +1276,69 @@ export function NativeDriveView({
         </div>
       )}
 
+      {/* Folder recursive download progress / result */}
+      {Object.values(folderJobs).map((job) => (
+        <div
+          key={job.jobId}
+          className="nd-folder-banner is-busy"
+          role="status"
+          aria-live="polite"
+        >
+          <div className="nd-folder-banner-text">
+            <Loader2 size={15} className="spin-loop" />
+            <span>
+              {job.phase === 'expanding'
+                ? `正在展开文件夹「${job.folderName}」… 已遍历 ${job.visitedDirs} 个目录，发现 ${job.filesFound} 个文件`
+                : `正在为「${job.folderName}」创建子目录并入队… 已入队 ${job.enqueued}/${job.totalFiles}`}
+            </span>
+          </div>
+          <div className="nd-error-actions">
+            <button
+              type="button"
+              className="btn-xs"
+              onClick={() => void handleCancelFolderDownload(job.jobId)}
+              aria-label={`取消展开文件夹 ${job.folderName}`}
+            >
+              <X size={12} />
+              <span>取消</span>
+            </button>
+          </div>
+        </div>
+      ))}
+
+      {folderResult && (
+        <div
+          className={`nd-folder-banner ${folderResult.ok ? 'is-ok' : 'is-fail'}`}
+          role="status"
+          aria-live="polite"
+        >
+          <div className="nd-folder-banner-text">
+            {folderResult.ok ? <CheckCircle2 size={15} /> : <AlertCircle size={15} />}
+            <div className="nd-folder-banner-copy">
+              <span>{folderResult.text}</span>
+              {folderResult.warnings.length > 0 && (
+                <ul className="nd-folder-warnings">
+                  {folderResult.warnings.map((warning, idx) => (
+                    <li key={idx}>{warning}</li>
+                  ))}
+                </ul>
+              )}
+            </div>
+          </div>
+          <div className="nd-error-actions">
+            <button
+              type="button"
+              className="icon-btn compact-xs"
+              onClick={() => setFolderResult(null)}
+              title="关闭展开结果"
+              aria-label="关闭文件夹展开结果"
+            >
+              <X size={12} />
+            </button>
+          </div>
+        </div>
+      )}
+
       {/* File Table Area */}
       <div className="nd-table-scroll">
         {loading && items.length === 0 ? (
@@ -1252,13 +1466,29 @@ export function NativeDriveView({
                     onClick={(e) => e.stopPropagation()}
                   >
                     {entry.isDir ? (
-                      <button
-                        type="button"
-                        className="btn-xs"
-                        onClick={() => handleEnterFolder(entry)}
-                      >
-                        打开
-                      </button>
+                      <span className="nd-row-act-group">
+                        <button
+                          type="button"
+                          className="btn-xs"
+                          onClick={() => handleEnterFolder(entry)}
+                        >
+                          打开
+                        </button>
+                        <button
+                          type="button"
+                          className="btn-xs accent"
+                          disabled={folderBusyIds.has(entry.id) || batchDownloading}
+                          onClick={() => void handleDownloadFolder(entry)}
+                          title="递归展开该文件夹并按子目录批量加入下载队列"
+                        >
+                          {folderBusyIds.has(entry.id) ? (
+                            <Loader2 size={11.5} className="spin-loop" />
+                          ) : (
+                            <FolderDown size={11.5} />
+                          )}
+                          <span>{folderBusyIds.has(entry.id) ? '展开中' : '下载文件夹'}</span>
+                        </button>
+                      </span>
                     ) : (
                       <button
                         type="button"

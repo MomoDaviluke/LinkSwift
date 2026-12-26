@@ -2,7 +2,7 @@ import { linkResult, parseTrace, requestMode } from './pan/link-diagnostics';
 import { randomUUID } from 'node:crypto';
 import { mkdir, open, writeFile } from 'node:fs/promises';
 import { existsSync, statSync } from 'node:fs';
-import { isAbsolute, relative, resolve, sep } from 'node:path';
+import { isAbsolute, join, relative, resolve, sep } from 'node:path';
 import {
   app,
   clipboard,
@@ -32,12 +32,15 @@ import type {
   ExternalPushTarget,
   NativeDownloadBatchResult,
   NativeFileEntry,
+  NativeFolderDownloadProgress,
+  NativeFolderDownloadResult,
   NativeListDirOptions,
   PanBounds,
   PanId,
   PanNavAction,
   ResourceLedgerUpsertInput,
   ToastMessage,
+  UpdateCheckResult,
   UpdateTaskUrlInput,
   WebDavMountInput,
   WindowControlAction
@@ -51,6 +54,13 @@ import {
 import type { DownloadLog } from './download/download-log';
 import type { IDownloadEngine } from './download/engine-interface';
 import type { AuthWindowManager } from './drivers/auth-window';
+import {
+  FolderDownloadAbortedError,
+  planFolderDownload,
+  resolveFolderSubdirPath,
+  sanitizeFolderSegment,
+  type FolderPlanFile
+} from './drivers/folder-download';
 import type { DriverRegistry } from './drivers/registry';
 import { DriverError } from './drivers/types';
 import { testWebDavConnection, type WebDavFetch } from './drivers/webdav-driver';
@@ -75,6 +85,7 @@ import {
 } from './store/portable-backup';
 import type { ResourceLedgerStore } from './store/resource-ledger';
 import { normalizeWebDavBaseUrl, type WebDavMountStore } from './store/webdav-store';
+import { sanitizeUpdateUrl, UpdateChecker } from './update-checker';
 
 export interface RegisterIpcDeps {
   mainWindow: BrowserWindow;
@@ -90,6 +101,7 @@ export interface RegisterIpcDeps {
   driverRegistry: DriverRegistry;
   webdavMountStore: WebDavMountStore;
   authWindowManager: AuthWindowManager;
+  updateChecker?: UpdateChecker;
   onWebDavMountsChanged?: () => void;
   webDavFetch?: WebDavFetch;
   sendToast: (toast: ToastMessage) => void;
@@ -176,6 +188,10 @@ const MAX_SHARE_PASSWORD_LENGTH = 32;
 const MAX_DOWNLOAD_ENTRIES = 100;
 const MAX_ENTRY_FIELD_LENGTH = 2048;
 const MAX_MIME_TYPE_LENGTH = 256;
+const MAX_FOLDER_JOB_ID_LENGTH = 128;
+const FOLDER_JOB_ID_RE = /^[A-Za-z0-9_-]{1,128}$/;
+const MAX_ACTIVE_FOLDER_JOBS = 8;
+const FOLDER_DOWNLOAD_LINK_CONCURRENCY = 4;
 const VALID_ORDER_BY = new Set<'name' | 'time' | 'size'>(['name', 'time', 'size']);
 const VALID_ORDER_DIR = new Set<'asc' | 'desc'>(['asc', 'desc']);
 
@@ -394,6 +410,91 @@ function sanitizeWebDavMountInput(raw: unknown): WebDavMountInput {
   return input;
 }
 
+interface SanitizedFolderDownloadOptions {
+  saveDir?: string;
+  jobId?: string;
+  maxDepth?: number;
+  maxFiles?: number;
+  maxPagesPerDir?: number;
+}
+
+function sanitizeFolderDownloadOptions(raw: unknown): SanitizedFolderDownloadOptions {
+  if (raw === undefined || raw === null) {
+    return {};
+  }
+  if (!isPlainRecord(raw)) {
+    throw new Error('文件夹下载参数无效');
+  }
+  const options: SanitizedFolderDownloadOptions = {};
+  if (raw.saveDir !== undefined && raw.saveDir !== null && raw.saveDir !== '') {
+    if (typeof raw.saveDir !== 'string') {
+      throw new Error('保存目录参数无效');
+    }
+    const validated = validateLocalPath(raw.saveDir);
+    if (!validated) {
+      throw new Error('保存目录无效，请选择本机绝对路径');
+    }
+    options.saveDir = validated;
+  }
+  if (raw.jobId !== undefined) {
+    if (
+      typeof raw.jobId !== 'string' ||
+      raw.jobId.trim().length > MAX_FOLDER_JOB_ID_LENGTH ||
+      !FOLDER_JOB_ID_RE.test(raw.jobId.trim())
+    ) {
+      throw new Error('文件夹下载任务标识无效');
+    }
+    options.jobId = raw.jobId.trim();
+  }
+  const limitKeys = ['maxDepth', 'maxFiles', 'maxPagesPerDir'] as const;
+  for (const key of limitKeys) {
+    const value = raw[key];
+    if (value === undefined) continue;
+    if (typeof value !== 'number' || !Number.isFinite(value) || value < 0 || value > 10000) {
+      throw new Error('文件夹展开限制参数无效');
+    }
+    options[key] = Math.floor(value);
+  }
+  return options;
+}
+
+async function runWithConcurrency<T>(
+  items: readonly T[],
+  limit: number,
+  worker: (item: T, index: number) => Promise<void>,
+  signal?: AbortSignal
+): Promise<void> {
+  if (items.length === 0) return;
+  const workerCount = Math.min(Math.max(1, Math.floor(limit)), items.length);
+  let nextIndex = 0;
+  const runners = Array.from({ length: workerCount }, async () => {
+    for (;;) {
+      if (signal?.aborted) return;
+      const current = nextIndex;
+      nextIndex += 1;
+      if (current >= items.length) return;
+      await worker(items[current], current);
+      if (signal?.aborted) return;
+    }
+  });
+  await Promise.all(runners);
+}
+
+function sanitizeSafeMirrorUrls(raw: unknown): string[] | undefined {
+  if (!Array.isArray(raw) || raw.length === 0) return undefined;
+  const seen = new Set<string>();
+  const filtered: string[] = [];
+  for (const candidate of raw) {
+    const validMirror = validateSafeHttpUrl(candidate);
+    if (!validMirror || seen.has(validMirror)) continue;
+    seen.add(validMirror);
+    if (filtered.length < MAX_MIRROR_URLS) {
+      filtered.push(validMirror);
+    }
+  }
+  return filtered.length > 0 ? filtered : undefined;
+}
+
 function validateSafeHttpUrl(rawUrl: unknown): string | null {
   if (typeof rawUrl !== 'string') {
     return null;
@@ -517,6 +618,9 @@ export function registerIpcHandlers(deps: RegisterIpcDeps): IpcBridgeHandle {
   const panTasks = new PanTaskEventRouter<PanTaskOwner>();
   // Track which WebContents owns each active XHR requestId with an invocation-unique token.
   const xhrOwners = new Map<string, XhrOwnerRecord>();
+  // Track in-flight native folder expansions/enqueues so the renderer can cancel them.
+  const activeFolderJobs = new Map<string, AbortController>();
+  let fallbackUpdateChecker: UpdateChecker | null = null;
   let deferredTelemetrySync = false;
 
   const isMainWindowSuspended = (): boolean => {
@@ -768,6 +872,33 @@ export function registerIpcHandlers(deps: RegisterIpcDeps): IpcBridgeHandle {
     electronVersion: process.versions.electron,
     nodeVersion: process.versions.node
   }));
+
+  handleMain('update:check', async (_event, rawForceRefresh): Promise<UpdateCheckResult> => {
+    const forceRefresh = rawForceRefresh === true;
+    try {
+      const checker =
+        deps.updateChecker ??
+        (fallbackUpdateChecker ??= new UpdateChecker({ currentVersion: app.getVersion() }));
+      return await checker.check({ forceRefresh });
+    } catch {
+      return {
+        status: 'error',
+        currentVersion: app.getVersion(),
+        checkedAt: Date.now(),
+        fromCache: false,
+        message: '检查更新失败，请稍后重试'
+      };
+    }
+  });
+
+  handleMain('update:open-release', async (_event, rawUrl) => {
+    const safeUrl = sanitizeUpdateUrl(rawUrl);
+    if (!safeUrl) {
+      return false;
+    }
+    await shell.openExternal(safeUrl);
+    return true;
+  });
 
   handleMain('app:export-backup', async (): Promise<BackupExportResult> => {
     const today = new Date().toISOString().slice(0, 10);
@@ -1211,6 +1342,230 @@ export function registerIpcHandlers(deps: RegisterIpcDeps): IpcBridgeHandle {
       return { enqueued, failed };
     }
   );
+
+  handleMain(
+    'driver:download-folder',
+    async (_event, rawDriverId, rawEntry, rawOptions): Promise<NativeFolderDownloadResult> => {
+      const driverId = validateDriverId(rawDriverId);
+      const driver = driverRegistry.get(driverId);
+      if (!driver) {
+        throw new Error('未找到对应的网盘驱动');
+      }
+      if (!driver.capabilities.browse) {
+        throw new Error('当前驱动不支持原生文件夹递归下载');
+      }
+      const rootEntry = validateNativeFileEntry(rawEntry, driverId);
+      if (!rootEntry.isDir) {
+        throw new Error('请选择一个文件夹进行下载');
+      }
+      const options = sanitizeFolderDownloadOptions(rawOptions);
+      const jobId = options.jobId ?? randomUUID();
+      if (activeFolderJobs.has(jobId)) {
+        throw new Error('该文件夹下载任务正在展开中，请稍候');
+      }
+      if (activeFolderJobs.size >= MAX_ACTIVE_FOLDER_JOBS) {
+        throw new Error('同时进行的文件夹展开任务过多，请稍后再试');
+      }
+
+      const controller = new AbortController();
+      activeFolderJobs.set(jobId, controller);
+
+      const rootName = sanitizeFolderSegment(rootEntry.name, 'folder');
+      const baseSaveDir = options.saveDir ?? join(configStore.get().downloadDir, rootName);
+      const emitProgress = (payload: NativeFolderDownloadProgress): void => {
+        if (controller.signal.aborted) return;
+        if (!mainWindow.isDestroyed() && !mainWindow.webContents.isDestroyed()) {
+          mainWindow.webContents.send('driver:folder-download-progress', payload);
+        }
+      };
+
+      const baseResult: NativeFolderDownloadResult = {
+        jobId,
+        rootName: rootEntry.name,
+        saveDir: baseSaveDir,
+        totalFiles: 0,
+        totalBytes: 0,
+        dirsVisited: 0,
+        emptyDirs: 0,
+        skippedDirs: 0,
+        skippedByCycle: 0,
+        skippedByDepth: 0,
+        skippedByFileLimit: 0,
+        truncated: false,
+        truncationReasons: [],
+        warnings: [],
+        enqueued: 0,
+        failed: [],
+        canceled: false
+      };
+
+      try {
+        let plan;
+        try {
+          plan = await planFolderDownload(driver, rootEntry, {
+            ...(options.maxDepth !== undefined ? { maxDepth: options.maxDepth } : {}),
+            ...(options.maxFiles !== undefined ? { maxFiles: options.maxFiles } : {}),
+            ...(options.maxPagesPerDir !== undefined
+              ? { maxPagesPerDir: options.maxPagesPerDir }
+              : {}),
+            signal: controller.signal,
+            onProgress: (progress) => {
+              emitProgress({
+                jobId,
+                phase: 'expanding',
+                visitedDirs: progress.visitedDirs,
+                filesFound: progress.filesFound,
+                enqueued: 0,
+                totalFiles: progress.totalFiles
+              });
+            }
+          });
+        } catch (err) {
+          if (err instanceof FolderDownloadAbortedError || controller.signal.aborted) {
+            return { ...baseResult, canceled: true };
+          }
+          throw new Error(sanitizeSafeDriverErrorMessage(err, '展开文件夹失败，请稍后重试'));
+        }
+
+        const summary = {
+          totalFiles: plan.files.length,
+          totalBytes: plan.totalBytes,
+          dirsVisited: plan.dirsVisited,
+          emptyDirs: plan.emptyDirs,
+          skippedDirs: plan.skippedDirs,
+          skippedByCycle: plan.skippedByCycle,
+          skippedByDepth: plan.skippedByDepth,
+          skippedByFileLimit: plan.skippedByFileLimit,
+          truncated: plan.truncated,
+          truncationReasons: plan.truncationReasons,
+          warnings: plan.warnings
+        };
+
+        if (plan.files.length === 0) {
+          return { ...baseResult, ...summary };
+        }
+
+        const failed: Array<{ name: string; error: string }> = [];
+        let enqueued = 0;
+        const createdDirs = new Set<string>();
+
+        const ensureSubdir = async (relativeSubdir: string): Promise<string> => {
+          const target = resolveFolderSubdirPath(baseSaveDir, relativeSubdir);
+          if (!createdDirs.has(target)) {
+            await mkdir(target, { recursive: true });
+            createdDirs.add(target);
+          }
+          return target;
+        };
+
+        const processFile = async (file: FolderPlanFile): Promise<void> => {
+          if (controller.signal.aborted) return;
+          try {
+            const link = await driver.getDownloadLink(file.entry);
+            if (controller.signal.aborted) return;
+            const safeUrl = validateSafeHttpUrl(link.url);
+            if (!safeUrl) {
+              failed.push({ name: file.relativePath, error: '下载直链安全校验未通过' });
+              return;
+            }
+            const resolvedPanId = link.panId ?? driver.panId ?? file.entry.panId;
+            const fallbackSourceRef = resolvedPanId
+              ? { panId: resolvedPanId, fileId: file.entry.id, scope: 'drive' as const }
+              : undefined;
+            // Keep driverId/fileId source metadata on every task so 403/410 link
+            // renewal providers can re-resolve the direct link without user input.
+            const sanitizedSourceRef =
+              sanitizeDownloadSourceRef(link.sourceRef, resolvedPanId) ??
+              sanitizeDownloadSourceRef(fallbackSourceRef, resolvedPanId);
+            const safeHeaders = pickStringHeaders(link.headers);
+            const safeMirrorUrls = sanitizeSafeMirrorUrls(link.mirrorUrls);
+
+            let targetSubdir: string;
+            try {
+              targetSubdir = await ensureSubdir(file.relativeSubdir);
+            } catch {
+              if (controller.signal.aborted) return;
+              failed.push({
+                name: file.relativePath,
+                error: '创建保存子目录失败，请检查写入权限'
+              });
+              return;
+            }
+            if (controller.signal.aborted) return;
+
+            const explicitSize =
+              typeof link.sizeBytes === 'number' &&
+              Number.isFinite(link.sizeBytes) &&
+              link.sizeBytes > 0
+                ? Math.floor(link.sizeBytes)
+                : file.sizeBytes;
+
+            await downloadManager.enqueue({
+              url: safeUrl,
+              filename: file.filename,
+              saveDir: targetSubdir,
+              ...(explicitSize > 0 ? { size: explicitSize } : {}),
+              ...(safeHeaders && Object.keys(safeHeaders).length > 0
+                ? { headers: safeHeaders }
+                : {}),
+              ...(safeMirrorUrls ? { mirrorUrls: safeMirrorUrls } : {}),
+              ...(resolvedPanId ? { panId: resolvedPanId } : {}),
+              ...(sanitizedSourceRef ? { sourceRef: sanitizedSourceRef } : {})
+            });
+            enqueued += 1;
+          } catch (err) {
+            if (controller.signal.aborted) return;
+            failed.push({
+              name: file.relativePath,
+              error: sanitizeSafeDriverErrorMessage(err, '获取下载链接失败')
+            });
+          }
+        };
+
+        await runWithConcurrency(
+          plan.files,
+          FOLDER_DOWNLOAD_LINK_CONCURRENCY,
+          async (file) => {
+            if (controller.signal.aborted) return;
+            await processFile(file);
+            if (controller.signal.aborted) return;
+            const processed = enqueued + failed.length;
+            if (processed === plan.files.length || processed % 10 === 0) {
+              emitProgress({
+                jobId,
+                phase: 'enqueueing',
+                visitedDirs: plan.dirsVisited,
+                filesFound: plan.files.length,
+                enqueued,
+                totalFiles: plan.files.length
+              });
+            }
+          },
+          controller.signal
+        );
+
+        return {
+          ...baseResult,
+          ...summary,
+          enqueued,
+          failed,
+          canceled: controller.signal.aborted
+        };
+      } finally {
+        activeFolderJobs.delete(jobId);
+      }
+    }
+  );
+
+  handleMain('driver:cancel-folder-download', (_event, rawJobId) => {
+    if (typeof rawJobId !== 'string') return false;
+    const jobId = rawJobId.trim();
+    if (!jobId || jobId.length > MAX_FOLDER_JOB_ID_LENGTH) return false;
+    const controller = activeFolderJobs.get(jobId);
+    if (!controller) return false;
+    controller.abort();
+    return true;
+  });
 
   // ==================== WebDAV Mount Channels (Main Shell Only) ====================
 
@@ -1777,6 +2132,10 @@ export function registerIpcHandlers(deps: RegisterIpcDeps): IpcBridgeHandle {
       }
       panTasks.clear();
       xhrOwners.clear();
+      for (const controller of activeFolderJobs.values()) {
+        controller.abort();
+      }
+      activeFolderJobs.clear();
     }
   };
 }
