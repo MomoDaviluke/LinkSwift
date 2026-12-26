@@ -1,0 +1,77 @@
+<?xml version="1.0" encoding="utf-8"?>
+<network-security-config>
+    <!-- Keep LAN WebDAV and generic HTTP(S) direct links working. -->
+    <base-config cleartextTrafficPermitted="true">
+        <trust-anchors>
+            <certificates src="system" />
+        </trust-anchors>
+    </base-config>
+
+    <!-- Cloud pan domains must always use HTTPS. -->
+    <domain-config cleartextTrafficPermitted="false">
+        <domain includeSubdomains="true">quark.cn</domain>
+        <domain includeSubdomains="true">myquark.cn</domain>
+        <domain includeSubdomains="true">baidu.com</domain>
+        <domain includeSubdomains="true">baidupcs.com</domain>
+        <domain includeSubdomains="true">uc.cn</domain>
+        <domain includeSubdomains="true">ucweb.com</domain>
+        <domain includeSubdomains="true">alipan.com</domain>
+        <domain includeSubdomains="true">aliyundrive.com</domain>
+        <domain includeSubdomains="true">aliyundrive.net</domain>
+        <domain includeSubdomains="true">aliyuncs.com</domain>
+        <domain includeSubdomains="true">alicdn.com</domain>
+        <domain includeSubdomains="true">123pan.com</domain>
+        <domain includeSubdomains="true">123pan.cn</domain>
+        <domain includeSubdomains="true">123pan.vip</domain>
+        <domain includeSubdomains="true">123684.com</domain>
+        <domain includeSubdomains="true">123865.com</domain>
+        <domain includeSubdomains="true">123952.com</domain>
+        <domain includeSubdomains="true">123912.com</domain>
+        <domain includeSubdomains="true">cjjd19.com</domain>
+        <domain includeSubdomains="true">myqcloud.com</domain>
+        <domain includeSubdomains="true">b-cdn.net</domain>
+        <domain includeSubdomains="true">189.cn</domain>
+        <domain includeSubdomains="true">ctyun.cn</domain>
+        <domain includeSubdomains="true">ctyunxs.cn</domain>
+        <domain includeSubdomains="true">chinatelecom.cn</domain>
+        <domain includeSubdomains="true">139.com</domain>
+        <domain includeSubdomains="true">yun.139.com</domain>
+        <domain includeSubdomains="true">cmcc.cn</domain>
+        <domain includeSubdomains="true">chinamobile.com</domain>
+        <domain includeSubdomains="true">xunlei.com</domain>
+        <domain includeSubdomains="true">xlpan.com</domain>
+        <domain includeSubdomains="true">sandai.net</domain>
+        <domain includeSubdomains="true">guangyapan.com</domain>
+        <domain includeSubdomains="true">qiniucdn.com</domain>
+        <domain includeSubdomains="true">bytecdn.cn</domain>
+        <domain includeSubdomains="true">woozooo.com</domain>
+        <domain includeSubdomains="true">lanzou.com</domain>
+        <domain includeSubdomains="true">lanzoub.com</domain>
+        <domain includeSubdomains="true">lanzouc.com</domain>
+        <domain includeSubdomains="true">lanzoud.com</domain>
+        <domain includeSubdomains="true">lanzoue.com</domain>
+        <domain includeSubdomains="true">lanzouf.com</domain>
+        <domain includeSubdomains="true">lanzoug.com</domain>
+        <domain includeSubdomains="true">lanzouh.com</domain>
+        <domain includeSubdomains="true">lanzoui.com</domain>
+        <domain includeSubdomains="true">lanzouj.com</domain>
+        <domain includeSubdomains="true">lanzouk.com</domain>
+        <domain includeSubdomains="true">lanzoul.com</domain>
+        <domain includeSubdomains="true">lanzoum.com</domain>
+        <domain includeSubdomains="true">lanzoun.com</domain>
+        <domain includeSubdomains="true">lanzouo.com</domain>
+        <domain includeSubdomains="true">lanzoup.com</domain>
+        <domain includeSubdomains="true">lanzouq.com</domain>
+        <domain includeSubdomains="true">lanzour.com</domain>
+        <domain includeSubdomains="true">lanzous.com</domain>
+        <domain includeSubdomains="true">lanzout.com</domain>
+        <domain includeSubdomains="true">lanzouu.com</domain>
+        <domain includeSubdomains="true">lanzouv.com</domain>
+        <domain includeSubdomains="true">lanzouw.com</domain>
+        <domain includeSubdomains="true">lanzoux.com</domain>
+        <domain includeSubdomains="true">lanzouy.com</domain>
+        <domain includeSubdomains="true">lanzou.cn</domain>
+        <domain includeSubdomains="true">lanzn.com</domain>
+        <domain includeSubdomains="true">lanzv.com</domain>
+    </domain-config>
+</network-security-config>
