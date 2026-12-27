@@ -42,6 +42,7 @@ sealed class AppUpdateCheckResult {
         val releaseNotes: String,
         val releasePageUrl: String,
         val apkDownloadUrl: String? = null,
+        val apkSha256: String? = null,
         val apkSizeBytes: Long? = null,
         val publishedAt: String? = null
     ) : AppUpdateCheckResult()
@@ -246,6 +247,7 @@ class AppUpdateChecker(private val options: Options) {
                 releaseNotes = releaseNotes,
                 releasePageUrl = releasePageUrl,
                 apkDownloadUrl = apk?.downloadUrl,
+                apkSha256 = apk?.sha256,
                 apkSizeBytes = apk?.sizeBytes,
                 publishedAt = publishedAt
             )
@@ -265,7 +267,8 @@ class AppUpdateChecker(private val options: Options) {
             if (!name.endsWith(".apk", ignoreCase = true)) continue
             val url = sanitizeTrustedUrl(asset.browserDownloadUrl, TRUSTED_GITHUB_HOSTS) ?: continue
             val sizeBytes = asset.size?.takeIf { it > 0L }
-            return TrustedApk(url, sizeBytes)
+            val digest = asset.digest?.takeIf { Regex("sha256:[a-fA-F0-9]{64}").matches(it) }
+            return TrustedApk(url, sizeBytes, digest)
         }
         return null
     }
@@ -323,7 +326,8 @@ class AppUpdateChecker(private val options: Options) {
 
     private data class TrustedApk(
         val downloadUrl: String,
-        val sizeBytes: Long?
+        val sizeBytes: Long?,
+        val sha256: String?
     )
 
     private suspend fun readBoundedBody(response: Response, maxBytes: Int): String =
@@ -424,6 +428,7 @@ private data class GitHubReleaseDto(
 
 @Serializable
 private data class GitHubAssetDto(
+    val digest: String? = null,
     val name: String? = null,
     @SerialName("browser_download_url") val browserDownloadUrl: String? = null,
     val size: Long? = null

@@ -25,7 +25,8 @@ import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
 import okhttp3.Call
 import okhttp3.Callback
-import okhttp3.Dispatcher
+import okhttp3.HttpUrl
+import com.linkswift.core.model.PublicAddress
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -105,22 +106,66 @@ private class LinkState(
  * an atomically replaced `.meta.json`; no URL / header secret is written there.
  */
 class ChunkedDownloadEngine(
-    httpClient: OkHttpClient,
+    private val httpClient: OkHttpClient,
+    private val allowLocalTestServer: Boolean = false,
     private val rateLimiter: TokenBucketRateLimiter = TokenBucketRateLimiter(),
     private val refreshProvider: LinkRefreshProvider? = null,
     private val diagnosticLog: DiagnosticLog? = null,
     private val clockMs: () -> Long = System::currentTimeMillis
 ) {
-    private val client: OkHttpClient = if (httpClient.dispatcher.maxRequestsPerHost >= 16) {
-        httpClient
-    } else {
-        httpClient.newBuilder()
-            .dispatcher(Dispatcher().apply {
-                maxRequests = 128
-                maxRequestsPerHost = 64
+    private fun sameOrigin(a: HttpUrl, b: HttpUrl) =
+        a.scheme == b.scheme && a.host == b.host && a.port == b.port
+
+    private fun downloadClient(request: DownloadRequest): OkHttpClient {
+        val start = request.url.toHttpUrlOrNull()
+        // Only an explicitly configured WebDAV endpoint may be on a private LAN.
+        val local = start?.takeIf { request.panId == com.linkswift.core.model.PanId.WEBDAV }
+        return httpClient.newBuilder()
+            .followRedirects(false)
+            .followSslRedirects(false)
+            .cookieJar(okhttp3.CookieJar.NO_COOKIES)
+            .dns(object : okhttp3.Dns {
+                override fun lookup(hostname: String): List<java.net.InetAddress> {
+                    val addresses = httpClient.dns.lookup(hostname)
+                    return if (allowLocalTestServer || hostname == local?.host) addresses
+                    else PublicAddress.checked(addresses)
+                }
             })
-            .build()
+            .addInterceptor { chain ->
+                var next = chain.request()
+                for (hop in 0..8) {
+                    val url = next.url
+                    val blocked = when {
+                        allowLocalTestServer -> false
+                        local?.host == url.host -> !sameOrigin(local, url)
+                        else -> PublicAddress.blocked(url.host)
+                    }
+                    if (url.username.isNotEmpty() || url.password.isNotEmpty() || blocked) {
+                        throw IOException("下载目标不受信任")
+                    }
+                    val response = chain.proceed(next)
+                    if (!response.isRedirect) return@addInterceptor response
+                    val target = response.header("Location")?.let(url::resolve)
+                    response.close()
+                    if (target == null || (url.isHttps && !target.isHttps)) throw IOException("下载跳转无效")
+                    next = next.newBuilder().url(target).apply {
+                        if (!sameOrigin(url, target)) {
+                            removeHeader("Cookie")
+                            removeHeader("Authorization")
+                            removeHeader("Proxy-Authorization")
+                            removeHeader("Host")
+                        }
+                    }.build()
+                }
+                throw IOException("下载跳转次数过多")
+            }.build()
     }
+
+    @OptIn(kotlinx.coroutines.InternalCoroutinesApi::class)
+    private suspend fun Call.cancelOnStop() =
+        currentCoroutineContext()[Job]?.invokeOnCompletion(onCancelling = true) { cause ->
+            if (cause != null) cancel()
+        }
 
     suspend fun download(
         request: DownloadRequest,
@@ -146,6 +191,7 @@ class ChunkedDownloadEngine(
         val request: DownloadRequest,
         val onProgress: (EngineProgress) -> Unit
     ) {
+        private val client = downloadClient(request)
         private val json = Json { ignoreUnknownKeys = true; encodeDefaults = true }
         private val stateLock = Any()
         private val emitLock = Any()
@@ -267,9 +313,26 @@ class ChunkedDownloadEngine(
         }
 
         private suspend fun tryRefresh(failedUrl: String, failedEpoch: Int, totalBytes: Long): Boolean {
-            val provider = refreshProvider ?: return false
             return linkMutex.withLock {
                 if (linkState.refreshEpoch != failedEpoch) return@withLock true
+                val current = failedUrl.toHttpUrlOrNull() ?: return@withLock false
+                while (linkState.mirrorUrls.isNotEmpty()) {
+                    val candidate = linkState.mirrorUrls.first()
+                    linkState.mirrorUrls = linkState.mirrorUrls.drop(1)
+                    val url = candidate.toHttpUrlOrNull() ?: continue
+                    if (url == current || (current.isHttps && !url.isHttps) ||
+                        url.username.isNotEmpty() || url.password.isNotEmpty() ||
+                        (!allowLocalTestServer && PublicAddress.blocked(url.host))) continue
+                    if (!sameOrigin(current, url)) {
+                        linkState.headers = linkState.headers.filterKeys {
+                            it.lowercase() in setOf("user-agent", "accept", "accept-encoding")
+                        }
+                    }
+                    linkState.url = candidate
+                    linkState.refreshEpoch++
+                    return@withLock true
+                }
+                val provider = refreshProvider ?: return@withLock false
                 if (linkState.refreshCount >= request.maxRefreshes) return@withLock false
                 val context = DownloadRefreshContext(
                     taskId = request.taskId,
@@ -291,7 +354,8 @@ class ChunkedDownloadEngine(
                         e
                     )
                 }
-                if (refreshed.url.toHttpUrlOrNull() == null) {
+                val newUrl = refreshed.url.toHttpUrlOrNull()
+                if (newUrl == null || (current.isHttps && !newUrl.isHttps)) {
                     throw DownloadException(DownloadErrorCode.LINK_EXPIRED, "续链返回的下载地址无效")
                 }
                 linkState.refreshCount += 1
@@ -300,7 +364,8 @@ class ChunkedDownloadEngine(
                 linkState.headers = if (refreshed.replaceHeaders) {
                     refreshed.headers
                 } else {
-                    linkState.headers + refreshed.headers
+                    if (sameOrigin(current, newUrl)) linkState.headers + refreshed.headers
+                    else refreshed.headers
                 }
                 if (refreshed.mirrorUrls.isNotEmpty()) {
                     linkState.mirrorUrls = refreshed.mirrorUrls
@@ -315,14 +380,14 @@ class ChunkedDownloadEngine(
             var headEtag: String? = null
             var headName: String? = null
             var headFinalUrl = linkState.url
-            var headUsable = false
 
             var headAttempts = 0
             while (true) {
                 currentCoroutineContext().ensureActive()
-                val urlAtRequest = linkState.url
-                val epochAtRequest = linkState.refreshEpoch
-                val requestBuilder = baseRequestBuilder(urlAtRequest, linkState.headers).head()
+                val (urlAtRequest, headers, epochAtRequest) = linkMutex.withLock {
+                    Triple(linkState.url, linkState.headers, linkState.refreshEpoch)
+                }
+                val requestBuilder = baseRequestBuilder(urlAtRequest, headers).head()
                 val call = client.newCall(requestBuilder.build())
                 val response = try {
                     call.await()
@@ -335,7 +400,7 @@ class ChunkedDownloadEngine(
                 response.use { resp ->
                     val code = resp.code
                     when {
-                        code == 403 || code == 410 -> {
+                        code == 403 || code == 410 || (code in 500..599 && linkState.mirrorUrls.isNotEmpty()) -> {
                             if (tryRefresh(urlAtRequest, epochAtRequest, headTotal ?: 0L)) {
                                 retry = true
                             } else {
@@ -343,15 +408,11 @@ class ChunkedDownloadEngine(
                             }
                         }
                         code in 200..299 -> {
-                            headUsable = true
                             headTotal = resp.header("Content-Length")?.trim()?.toLongOrNull()?.takeIf { it >= 0L }
-                            val acceptRanges = resp.header("Accept-Ranges")?.contains("bytes", ignoreCase = true) == true
                             headEtag = resp.header("ETag")
                             headName = parseFileNameFromDisposition(resp.header("Content-Disposition"))
                             headFinalUrl = resp.request.url.toString()
-                            if (acceptRanges && (headTotal ?: 0L) > 0L) {
-                                return ProbeInfo(headTotal!!, true, headEtag, headName, headFinalUrl)
-                            }
+
                         }
                         code == 405 || code == 501 || code == 429 -> {
                             // Fall through to a Range: bytes=0-0 probe.
@@ -378,9 +439,10 @@ class ChunkedDownloadEngine(
             var rangeRetries = 0
             while (true) {
                 currentCoroutineContext().ensureActive()
-                val urlAtRequest = linkState.url
-                val epochAtRequest = linkState.refreshEpoch
-                val built = baseRequestBuilder(urlAtRequest, linkState.headers)
+                val (urlAtRequest, headers, epochAtRequest) = linkMutex.withLock {
+                    Triple(linkState.url, linkState.headers, linkState.refreshEpoch)
+                }
+                val built = baseRequestBuilder(urlAtRequest, headers)
                     .header("Range", "bytes=0-0")
                     .get()
                     .build()
@@ -389,6 +451,7 @@ class ChunkedDownloadEngine(
                     call.await()
                 } catch (e: IOException) {
                     currentCoroutineContext().ensureActive()
+                    if (linkState.mirrorUrls.isNotEmpty() && tryRefresh(urlAtRequest, epochAtRequest, 0L)) continue
                     throw DownloadException(DownloadErrorCode.NETWORK, "网络请求失败，请检查连接后重试", e)
                 }
                 var retry = false
@@ -398,7 +461,7 @@ class ChunkedDownloadEngine(
                 response.use { resp ->
                     val code = resp.code
                     when {
-                        code == 403 || code == 410 -> {
+                        code == 403 || code == 410 || (code in 500..599 && linkState.mirrorUrls.isNotEmpty()) -> {
                             if (tryRefresh(urlAtRequest, epochAtRequest, headTotal ?: 0L)) {
                                 retry = true
                             } else {
@@ -408,7 +471,7 @@ class ChunkedDownloadEngine(
                         code == 206 -> {
                             val range = parseContentRange(resp.header("Content-Range"))
                             val total = range?.total ?: headTotal
-                            val supportsRange = total != null && total > 0L
+                            val supportsRange = range?.start == 0L && range.end == 0L && total != null && total > 0L
                             result = ProbeInfo(
                                 totalBytes = total ?: 0L,
                                 supportsRange = supportsRange,
@@ -430,7 +493,9 @@ class ChunkedDownloadEngine(
                             )
                         }
                         code == 416 -> {
-                            if (headTotal != null && headTotal!! > 0L) {
+                            if (resp.header("Content-Range")?.trim() == "bytes */0" || headTotal == 0L) {
+                                result = ProbeInfo(0, false, headEtag, headName, headFinalUrl)
+                            } else if (headTotal != null && headTotal!! > 0L) {
                                 result = ProbeInfo(
                                     totalBytes = headTotal!!,
                                     supportsRange = false,
@@ -658,16 +723,15 @@ class ChunkedDownloadEngine(
                 }
                 if (alreadyDone) return
 
-                val urlAtRequest = linkState.url
-                val epochAtRequest = linkState.refreshEpoch
-                val built = baseRequestBuilder(urlAtRequest, linkState.headers)
+                val (urlAtRequest, headers, epochAtRequest) = linkMutex.withLock {
+                    Triple(linkState.url, linkState.headers, linkState.refreshEpoch)
+                }
+                val built = baseRequestBuilder(urlAtRequest, headers)
                     .header("Range", "bytes=$offset-$end")
                     .get()
                     .build()
                 val call = client.newCall(built)
-                val cancelHandle = currentCoroutineContext()[Job]?.invokeOnCompletion { cause ->
-                    if (cause != null) runCatching { call.cancel() }
-                }
+                val cancelHandle = call.cancelOnStop()
                 var response: Response? = null
                 var continueLoop = false
                 var returnFromSegment = false
@@ -763,7 +827,7 @@ class ChunkedDownloadEngine(
                                 continueLoop = true
                             }
                         }
-                        code == 403 || code == 410 -> {
+                        code == 403 || code == 410 || (code in 500..599 && linkState.mirrorUrls.isNotEmpty()) -> {
                             val refreshed = tryRefresh(urlAtRequest, epochAtRequest, probe.totalBytes)
                             if (refreshed) {
                                 attempt += 1
@@ -797,6 +861,7 @@ class ChunkedDownloadEngine(
                     }
                 } catch (e: IOException) {
                     currentCoroutineContext().ensureActive()
+                    if (linkState.mirrorUrls.isNotEmpty() && tryRefresh(urlAtRequest, epochAtRequest, probe.totalBytes)) continue
                     if (attempt >= request.maxRetriesPerSegment) {
                         throw DownloadException(DownloadErrorCode.NETWORK, "网络请求失败，请检查连接后重试", e)
                     }
@@ -824,18 +889,17 @@ class ChunkedDownloadEngine(
             var lastEmitBytes = 0L
             while (true) {
                 currentCoroutineContext().ensureActive()
-                val urlAtRequest = linkState.url
-                val epochAtRequest = linkState.refreshEpoch
-                val built = baseRequestBuilder(urlAtRequest, linkState.headers).get().build()
-                val call = client.newCall(built)
-                val cancelHandle = currentCoroutineContext()[Job]?.invokeOnCompletion { cause ->
-                    if (cause != null) runCatching { call.cancel() }
+                val (urlAtRequest, headers, epochAtRequest) = linkMutex.withLock {
+                    Triple(linkState.url, linkState.headers, linkState.refreshEpoch)
                 }
+                val built = baseRequestBuilder(urlAtRequest, headers).get().build()
+                val call = client.newCall(built)
+                val cancelHandle = call.cancelOnStop()
                 var response: Response? = null
                 try {
                     response = call.await()
                     val code = response.code
-                    if (code == 403 || code == 410) {
+                    if (code == 403 || code == 410 || (code in 500..599 && linkState.mirrorUrls.isNotEmpty())) {
                         if (tryRefresh(urlAtRequest, epochAtRequest, probe.totalBytes)) {
                             attempt += 1
                             if (attempt > request.maxRetriesPerSegment + request.maxRefreshes) {
@@ -898,6 +962,7 @@ class ChunkedDownloadEngine(
                     return request.partFile
                 } catch (e: IOException) {
                     currentCoroutineContext().ensureActive()
+                    if (linkState.mirrorUrls.isNotEmpty() && tryRefresh(urlAtRequest, epochAtRequest, probe.totalBytes)) continue
                     if (attempt >= request.maxRetriesPerSegment) {
                         throw DownloadException(DownloadErrorCode.NETWORK, "网络请求失败，请检查连接后重试", e)
                     }

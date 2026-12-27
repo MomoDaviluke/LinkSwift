@@ -5,6 +5,7 @@ import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
+import { loadDownloadStateKey } from '../../src/main/download/download-state';
 import { DownloadManager } from '../../src/main/download/download-manager';
 import { DownloadLog } from '../../src/main/download/download-log';
 import type { DownloadTaskSnapshot, DownloadTelemetryPayload } from '../../src/shared/types';
@@ -131,6 +132,67 @@ afterEach(async () => {
 });
 
 describe('DownloadManager', () => {
+  it('persists only the OS-wrapped key and never replaces an inaccessible key', () => {
+    const path = join(makeTempDir(), 'downloads.key');
+    let unwrapped = '';
+    const cipher = {
+      isEncryptionAvailable: () => true,
+      encrypt: (value: string) => { unwrapped = value; return 'wrapped-key'; },
+      decrypt: (value: string) => value === 'wrapped-key' ? unwrapped : ''
+    };
+    expect(loadDownloadStateKey(path, { ...cipher, isEncryptionAvailable: () => false })).toBeUndefined();
+    expect(existsSync(path)).toBe(false);
+    const key = loadDownloadStateKey(path, cipher);
+    expect(Buffer.from(key!, 'base64')).toHaveLength(32);
+    expect(readFileSync(path, 'utf8')).toBe('wrapped-key');
+    expect(loadDownloadStateKey(path, { ...cipher, decrypt: () => '' })).toBeUndefined();
+    expect(readFileSync(path, 'utf8')).toBe('wrapped-key');
+    expect(loadDownloadStateKey(path, cipher)).toBe(key);
+  });
+
+  it('resumes an authenticated signed URL after restart without exposing credentials to disk', async () => {
+    const data = makeDeterministicBuffer(1024 * 1024, 42);
+    const dir = makeTempDir();
+    const options = {
+      stateFilePath: join(dir, 'downloads.json'), stateKey: Buffer.alloc(32, 9).toString('base64'),
+      defaultDownloadDir: dir, defaultThreads: 1, maxConcurrentTasks: 1, speedLimitBps: 0
+    };
+    let restarted = false;
+    const resumed: string[] = [];
+    const auth = 'Basic ' + Buffer.from('user:pass').toString('base64');
+    const { baseUrl } = await startServer((req, res) => {
+      if (req.headers.authorization !== auth || req.url !== '/file?access_token=signed-value') {
+        res.writeHead(401).end();
+        return;
+      }
+      if (restarted) resumed.push(req.headers.range ?? 'no-range');
+      serveRangeData(data, req, res, restarted ? 0 : 20);
+    });
+    const first = new DownloadManager(options);
+    activeManagers.push(first);
+    const url = baseUrl + '/file?access_token=signed-value';
+    const task = await first.enqueue({ url, filename: 'auth.bin', headers: { Authorization: auth } });
+    await waitFor(() => first.list()[0].downloadedBytes > 0);
+    await first.shutdown();
+    activeManagers.pop();
+    const disk = readFileSync(options.stateFilePath, 'utf8');
+    expect(disk).not.toContain(auth);
+    expect(disk).not.toContain('signed-value');
+    const meta = readFileSync(join(dir, 'auth.bin.lswift-' + task.id + '.meta.json'), 'utf8');
+    expect(meta).not.toContain('signed-value');
+    const locked = new DownloadManager({ ...options, stateKey: Buffer.alloc(32, 8).toString('base64') });
+    expect(locked.list()).toEqual([]);
+    await locked.shutdown();
+    restarted = true;
+    const second = new DownloadManager(options);
+    activeManagers.push(second);
+    expect(second.list()[0]).toMatchObject({ url, headers: { Authorization: auth }, status: 'paused' });
+    expect(await second.resume(task.id)).toBe(true);
+    await waitFor(() => second.list()[0].status === 'completed');
+    expect(resumed[0]).toMatch(/^bytes=[1-9]/);
+    expect(fileSha256(second.list()[0].targetPath)).toBe(sha256(data));
+  });
+
   it('enforces maxConcurrentTasks = 2 across 4 queued tasks and completes all of them', async () => {
     const files = new Map<string, Buffer>([
       ['/f1', makeDeterministicBuffer(512 * 1024, 1)],

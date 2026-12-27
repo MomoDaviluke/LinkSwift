@@ -1,5 +1,7 @@
 package com.linkswift.android.ui
 
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -52,9 +54,13 @@ fun DownloadsTab(
     onDelete: (String) -> Unit
 ) {
     var filter by rememberSaveable { mutableIntStateOf(0) }
-    val active = tasks.filter { it.status != DownloadTaskStatus.COMPLETED }
     val completed = tasks.filter { it.status == DownloadTaskStatus.COMPLETED }
-    val shown = if (filter == 0) active else completed
+    val failed = tasks.filter { it.status == DownloadTaskStatus.FAILED }
+    val cancelled = tasks.filter { it.status == DownloadTaskStatus.CANCELLED }
+    val active = tasks.filter { it.status !in setOf(DownloadTaskStatus.COMPLETED, DownloadTaskStatus.FAILED, DownloadTaskStatus.CANCELLED) }
+    val groups = listOf(active, completed, failed, cancelled)
+    val labels = listOf("进行中", "已完成", "失败", "已取消")
+    val shown = groups[filter]
 
     Column(Modifier.fillMaxSize()) {
         Card(
@@ -99,24 +105,18 @@ fun DownloadsTab(
                     }
                 }
                 Spacer(Modifier.height(8.dp))
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    FilterChip(
-                        selected = filter == 0,
-                        onClick = { filter = 0 },
-                        label = { Text("进行中 (${active.size})") }
-                    )
-                    FilterChip(
-                        selected = filter == 1,
-                        onClick = { filter = 1 },
-                        label = { Text("已完成 (${completed.size})") }
-                    )
+                Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    labels.forEachIndexed { index, label ->
+                        FilterChip(selected = filter == index, onClick = { filter = index },
+                            label = { Text("$label (" + groups[index].size + ")") })
+                    }
                 }
             }
         }
         if (shown.isEmpty()) {
             Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                 Text(
-                    if (filter == 0) "暂无进行中的下载任务" else "暂无已完成的任务",
+                    "暂无" + labels[filter] + "的任务",
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
             }

@@ -72,7 +72,7 @@ fun DrivesTab(
     onBrowse: (String) -> Unit,
     onClearCredentials: (PanId) -> Unit,
     onAddDirectLink: (String, String) -> Unit,
-    onSavePanToken: (PanId, TokenCredentialInput) -> Unit,
+    onSavePanToken: (PanId, TokenCredentialInput, () -> Unit) -> Unit,
     onResolveLanzou: (
         shareUrl: String,
         password: String?,
@@ -171,8 +171,7 @@ fun DrivesTab(
             panId = pan,
             onDismiss = { tokenDialogPan = null },
             onConfirm = { input ->
-                onSavePanToken(pan, input)
-                tokenDialogPan = null
+                onSavePanToken(pan, input) { if (tokenDialogPan == pan) tokenDialogPan = null }
             }
         )
     }
@@ -680,6 +679,7 @@ fun BrowserScreen(
                     EntryRow(
                         entry = entry,
                         busy = busyEntryId == entry.id,
+                        downloadEnabled = busyEntryId == null,
                         folderDownloadEnabled = scanning == null,
                         folderScanning = scanning != null && entry.isDir && scanning.folderId == entry.id,
                         onOpen = { onOpenEntry(entry) },
@@ -707,6 +707,7 @@ fun BrowserScreen(
 private fun EntryRow(
     entry: DriveEntry,
     busy: Boolean,
+    downloadEnabled: Boolean,
     folderDownloadEnabled: Boolean,
     folderScanning: Boolean,
     onOpen: () -> Unit,
@@ -764,7 +765,7 @@ private fun EntryRow(
             } else {
                 Button(
                     onClick = onDownload,
-                    enabled = !busy,
+                    enabled = downloadEnabled,
                     contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp)
                 ) {
                     if (busy) {

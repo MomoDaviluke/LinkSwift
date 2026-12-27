@@ -48,5 +48,8 @@ jobs:
       - name: Unit tests
         run: npm test
 
-      - name: Build (compile only, no packaging/signing)
-        run: npm run build
+      - name: Build and verify packaged resources
+        run: |
+          npm run pack:dir
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if (!(Test-Path "release/win-unpacked/resources/vendor/jquery.min.js")) { throw "Missing vendor resources" }

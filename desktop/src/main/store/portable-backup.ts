@@ -1,4 +1,3 @@
-import { isAbsolute } from 'node:path';
 import { scrubUrlSecrets, stripSensitiveQueryParams } from '../clipboard-watcher';
 import type {
   AppConfig,
@@ -18,22 +17,12 @@ import {
 export const BACKUP_SCHEMA_VERSION = 1;
 export const MAX_BACKUP_FILE_BYTES = 4 * 1024 * 1024;
 const MAX_LEDGER_IMPORT_ITEMS = 1000;
-const CONTROL_CHARS_RE = /[\x00-\x1f\x7f]/;
-const UNC_OR_DEVICE_PATH_RE = /^[\\/]{2}/;
 
 export class PortableBackupError extends Error {
   constructor(message: string) {
     super(message);
     this.name = 'PortableBackupError';
   }
-}
-
-function isSafeAbsoluteLocalPath(raw: unknown): raw is string {
-  if (typeof raw !== 'string') return false;
-  const trimmed = raw.trim();
-  if (!trimmed || CONTROL_CHARS_RE.test(trimmed)) return false;
-  if (UNC_OR_DEVICE_PATH_RE.test(trimmed)) return false;
-  return isAbsolute(trimmed);
 }
 
 export interface PortableWebDavMountEntry {
@@ -119,7 +108,6 @@ export function buildPortableBackup(input: {
   const cfg = input.config;
 
   const sanitizedConfig: AppConfigPatch = {
-    downloadDir: cfg.downloadDir,
     defaultThreads: cfg.defaultThreads,
     maxConcurrentTasks: cfg.maxConcurrentTasks,
     speedLimitBps: cfg.speedLimitBps,
@@ -148,24 +136,24 @@ export function buildPortableBackup(input: {
         name: node.name,
         rpcUrl: sanitizeExportUrl(node.rpcUrl),
         secret: '',
-        dir: node.dir,
+        dir: '',
         isDefault: node.isDefault
       })),
       bitcomet: {
         rpcUrl: sanitizeExportUrl(cfg.external.bitcomet.rpcUrl),
         username: cfg.external.bitcomet.username,
         password: '',
-        dir: cfg.external.bitcomet.dir
+        dir: ''
       },
       abdm: {
         rpcUrl: sanitizeExportUrl(cfg.external.abdm.rpcUrl),
         apiKey: '',
-        dir: cfg.external.abdm.dir
+        dir: ''
       },
       idm: {
         // Never export machine-local executable paths
         exePath: '',
-        dir: cfg.external.idm.dir
+        dir: ''
       }
     }
   };
@@ -287,23 +275,16 @@ export function parsePortableBackup(rawText: string): PortableBackupPayload {
  * Merge imported config over current config without leaking or clobbering local secrets:
  * - Local Aria2 secret is preserved ONLY when both `id` and normalized endpoint match.
  * - Local BitComet password and ABDM apiKey are preserved ONLY when endpoint origin matches.
- * - `downloadDir` is kept on current machine unless imported path actually exists locally.
+ * - Machine-local paths never migrate, including from earlier backups.
  */
 export function mergeImportedConfig(
   current: AppConfig,
   imported: AppConfigPatch,
-  options: { dirExists: (targetPath: string) => boolean }
+  _options?: { dirExists: (targetPath: string) => boolean }
 ): AppConfigPatch {
   const patch: AppConfigPatch = {};
 
-  if (
-    isSafeAbsoluteLocalPath(imported.downloadDir) &&
-    options.dirExists(imported.downloadDir.trim())
-  ) {
-    patch.downloadDir = imported.downloadDir.trim();
-  } else {
-    patch.downloadDir = current.downloadDir;
-  }
+  patch.downloadDir = current.downloadDir;
 
   if (imported.defaultThreads !== undefined) patch.defaultThreads = imported.defaultThreads;
   if (imported.maxConcurrentTasks !== undefined) patch.maxConcurrentTasks = imported.maxConcurrentTasks;
@@ -367,7 +348,7 @@ export function mergeImportedConfig(
                 : `Aria2 ${index + 1}`,
             rpcUrl,
             secret: preserveSecret ? existing.secret : '',
-            dir: typeof node.dir === 'string' ? node.dir : '',
+            dir: existing?.dir ?? '',
             isDefault: node.isDefault === true
           };
         });
@@ -386,7 +367,7 @@ export function mergeImportedConfig(
         rpcUrl,
         username: typeof bc.username === 'string' ? bc.username : current.external.bitcomet.username,
         password: sameOrigin ? current.external.bitcomet.password : '',
-        dir: typeof bc.dir === 'string' ? bc.dir : current.external.bitcomet.dir
+        dir: current.external.bitcomet.dir
       };
     }
 
@@ -402,20 +383,12 @@ export function mergeImportedConfig(
       extPatch.abdm = {
         rpcUrl,
         apiKey: sameOrigin ? current.external.abdm.apiKey : '',
-        dir: typeof abdm.dir === 'string' ? abdm.dir : current.external.abdm.dir
+        dir: current.external.abdm.dir
       };
     }
 
     if (isPlainRecord(imported.external.idm)) {
-      const idm = imported.external.idm;
-      // Never import executable paths from untrusted backup files (prevents arbitrary exec / SMB NTLM leak).
-      extPatch.idm = {
-        exePath: current.external.idm.exePath,
-        dir:
-          typeof idm.dir === 'string' && !CONTROL_CHARS_RE.test(idm.dir)
-            ? idm.dir
-            : current.external.idm.dir
-      };
+      extPatch.idm = { ...current.external.idm };
     }
 
     patch.external = extPatch;
@@ -449,13 +422,12 @@ export function planWebDavImport(
       const baseUrl = normalizeWebDavBaseUrl(raw.baseUrl);
       const rootPath = normalizeWebDavRootPath(raw.rootPath);
       const key = makeMountKey(baseUrl, rootPath);
-      if (plannedKeys.has(key)) {
+      const existing = existingByKey.get(key);
+      if (plannedKeys.has(key) || (existing && existing.username !== raw.username.trim())) {
         skipped++;
         continue;
       }
       plannedKeys.add(key);
-
-      const existing = existingByKey.get(key);
       if (existing) {
         updates.push({
           id: existing.id,

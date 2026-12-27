@@ -74,7 +74,8 @@ data class EnqueueDownloadRequest(
     val sourceRef: DownloadSourceRef? = null,
     val threads: Int? = null,
     val serverSpeedCapHint: String? = null,
-    val relativeSubdir: String? = null
+    val relativeSubdir: String? = null,
+    val expectedSha256: String? = null
 )
 
 @Serializable
@@ -101,6 +102,7 @@ class DownloadManager private constructor(
     private val networkGate: NetworkGate,
     private val ioDispatcher: CoroutineDispatcher,
     private val clockMs: () -> Long,
+    private val allowLocalTestServer: Boolean = false,
     private val connectivityManager: ConnectivityManager?
 ) {
     constructor(
@@ -160,6 +162,7 @@ class DownloadManager private constructor(
         networkGate = networkGate,
         ioDispatcher = ioDispatcher,
         clockMs = clockMs,
+        allowLocalTestServer = true,
         connectivityManager = null
     )
 
@@ -237,6 +240,7 @@ class DownloadManager private constructor(
             panId = panId,
             sourceRef = input.sourceRef,
             mirrorUrls = input.mirrorUrls,
+            expectedSha256 = input.expectedSha256,
             status = DownloadTaskStatus.QUEUED,
             threads = effectiveThreads,
             serverSpeedCapHint = input.serverSpeedCapHint ?: com.linkswift.core.model.ServerSpeedCapDetector.hint(panId, url),
@@ -557,6 +561,7 @@ class DownloadManager private constructor(
         val currentSettings = synchronized(stateLock) { settings }
         val engine = ChunkedDownloadEngine(
             httpClient = okHttpClient,
+            allowLocalTestServer = allowLocalTestServer,
             rateLimiter = rateLimiter,
             refreshProvider = linkRefreshProvider,
             diagnosticLog = diagnosticLog
@@ -567,6 +572,7 @@ class DownloadManager private constructor(
             fileName = task.fileName,
             headers = task.headers,
             mirrorUrls = task.mirrorUrls,
+            expectedSha256 = task.expectedSha256,
             panId = task.panId,
             sourceRef = task.sourceRef,
             maxThreads = task.threads.coerceIn(1, 64),
@@ -759,16 +765,14 @@ class DownloadManager private constructor(
     }
 
     private fun persistIfDue(force: Boolean) {
-        val snapshot: List<DownloadTask>
         val now = clockMs()
         synchronized(stateLock) {
             if (!force && now - lastPersistMs < TASK_PERSIST_INTERVAL_MS) return
             lastPersistMs = now
-            snapshot = tasks.values.toList()
         }
         scope.launch {
             persistMutex.withLock {
-                writeTasksSnapshot(snapshot)
+                writeTasksSnapshot(synchronized(stateLock) { tasks.values.toList() })
             }
         }
     }

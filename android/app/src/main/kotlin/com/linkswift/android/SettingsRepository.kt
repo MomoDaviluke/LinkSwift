@@ -32,19 +32,21 @@ class SettingsRepository(
     @Volatile
     var onChanged: ((AppSettings) -> Unit)? = null
 
-    init {
-        persistScope.launch {
-            try {
-                // After close(), buffered settings are still drained before this loop ends.
-                for (next in persistChannel) {
-                    persist(next)
-                }
-            } finally {
-                persistScope.cancel()
-            }
+    private val writer = persistScope.launch {
+        try {
+            for (next in persistChannel) persist(next)
+        } finally {
+            persistScope.cancel()
         }
     }
 
+    internal suspend fun closeAndJoin() {
+        close()
+        writer.join()
+    }
+
+    // Publish and queue each snapshot in the same order, even with concurrent callers.
+    @Synchronized
     fun update(transform: (AppSettings) -> AppSettings): AppSettings {
         val next = _settings.updateAndGet { current -> transform(current).normalized() }
         if (!closed.get()) persistChannel.trySend(next)
@@ -53,6 +55,7 @@ class SettingsRepository(
     }
 
     /** Idempotently closes the persistence pipeline and releases its coroutine scope. */
+    @Synchronized
     fun close() {
         if (!closed.compareAndSet(false, true)) return
         persistChannel.close()

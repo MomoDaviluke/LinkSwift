@@ -72,6 +72,10 @@ class AppContainer(context: Context) {
         initialRateBytesPerSec = settingsRepository.settings.value.effectiveSpeedLimitBps()
     )
     val baseHttpClient: OkHttpClient = OkHttpClient.Builder()
+        .dispatcher(okhttp3.Dispatcher().apply {
+            maxRequests = 128
+            maxRequestsPerHost = 64
+        })
         .connectTimeout(15, TimeUnit.SECONDS)
         .readTimeout(60, TimeUnit.SECONDS)
         .writeTimeout(30, TimeUnit.SECONDS)

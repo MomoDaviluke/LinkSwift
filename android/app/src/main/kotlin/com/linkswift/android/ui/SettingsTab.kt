@@ -82,11 +82,11 @@ fun SettingsTab(
     onImportConfig: () -> Unit,
     onClearLog: () -> Unit,
     onClearCredentials: (PanId) -> Unit,
-    onSavePanToken: (PanId, TokenCredentialInput) -> Unit,
+    onSavePanToken: (PanId, TokenCredentialInput, () -> Unit) -> Unit,
     updateState: UpdateCheckUiState = UpdateCheckUiState(),
     onCheckUpdate: (Boolean) -> Unit = {},
     onOpenReleasePage: (String) -> Unit = {},
-    onDownloadApk: (String, String) -> Unit = { _, _ -> }
+    onDownloadApk: (String, String, String?) -> Unit = { _, _, _ -> }
 ) {
     var editingMount by remember { mutableStateOf<WebDavMountConfig?>(null) }
     var showMountDialog by remember { mutableStateOf(false) }
@@ -425,7 +425,7 @@ fun SettingsTab(
                                     val apkUrl = result.apkDownloadUrl
                                     if (apkUrl != null) {
                                         Button(
-                                            onClick = { onDownloadApk(apkUrl, result.tagName) }
+                                            onClick = { onDownloadApk(apkUrl, result.tagName, result.apkSha256) }
                                         ) { Text("下载新版 APK") }
                                     }
                                 }
@@ -559,8 +559,7 @@ fun SettingsTab(
             panId = pan,
             onDismiss = { selectedTokenPan = null },
             onConfirm = { input ->
-                onSavePanToken(pan, input)
-                selectedTokenPan = null
+                onSavePanToken(pan, input) { if (selectedTokenPan == pan) selectedTokenPan = null }
             }
         )
     }
@@ -622,6 +621,7 @@ private fun WebDavMountDialog(
     var name by remember(existing?.id) { mutableStateOf(existing?.name.orEmpty()) }
     var baseUrl by remember(existing?.id) { mutableStateOf(existing?.baseUrl.orEmpty()) }
     var username by remember(existing?.id) { mutableStateOf(existing?.username.orEmpty()) }
+    var clearPassword by remember(existing?.id) { mutableStateOf(false) }
     var password by remember(existing?.id) { mutableStateOf("") }
     var rootPath by remember(existing?.id) { mutableStateOf(existing?.rootPath ?: "/") }
     AlertDialog(
@@ -651,13 +651,20 @@ private fun WebDavMountDialog(
                     modifier = Modifier.fillMaxWidth()
                 )
                 OutlinedTextField(
+                    enabled = !clearPassword,
                     value = password,
                     onValueChange = { password = it },
-                    label = { Text(if (existing == null) "密码（可选）" else "密码（留空保留原密码）") },
+                    label = { Text(if (existing == null) "密码（可选）" else "密码（同账号留空保留原密码）") },
                     singleLine = true,
                     visualTransformation = PasswordVisualTransformation(),
                     modifier = Modifier.fillMaxWidth()
                 )
+                if (existing?.hasPassword == true) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Switch(checked = clearPassword, onCheckedChange = { clearPassword = it })
+                        Text("清空已保存的密码")
+                    }
+                }
                 OutlinedTextField(
                     value = rootPath,
                     onValueChange = { rootPath = it },
@@ -675,14 +682,15 @@ private fun WebDavMountDialog(
         confirmButton = {
             TextButton(
                 onClick = {
-                    val keepExisting = existing != null && password.isEmpty()
+                    val keepExisting = existing != null && !clearPassword && password.isEmpty() && existing.username == username.trim()
                     onConfirm(
                         WebDavMountInput(
                             id = existing?.id,
                             name = name.trim(),
                             baseUrl = baseUrl.trim(),
                             username = username.trim(),
-                            password = if (password.isEmpty()) null else password,
+                            accentColor = existing?.accentColor,
+                            password = if (clearPassword || password.isEmpty()) null else password,
                             keepExistingPassword = keepExisting,
                             rootPath = rootPath.trim().ifEmpty { "/" }
                         )

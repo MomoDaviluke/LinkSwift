@@ -31,6 +31,7 @@ data class PortableConfigPayload(
     val settings: AppSettings = AppSettings(),
     val webdavMounts: List<PortableWebDavMount> = emptyList(),
     /** `android` for old/new Android exports, `desktop` for a pure desktop backup. */
+    val droppedCount: Int = 0,
     val sourceFormat: String = PortableSettingsCodec.SOURCE_FORMAT_ANDROID
 )
 
@@ -139,12 +140,14 @@ object PortableSettingsCodec {
             ?: 0L
         val appVersion = root.stringOrNull("appVersion") ?: DEFAULT_APP_VERSION
 
+        val parsedMounts = parseWebDavMounts(root)
         return PortableConfigPayload(
             schemaVersion = SCHEMA_VERSION,
             exportedAtEpochMs = exportedAt,
             appVersion = appVersion,
             settings = merged.normalized(),
-            webdavMounts = parseWebDavMounts(root),
+            webdavMounts = parsedMounts,
+            droppedCount = ((root["webdavMounts"] as? JsonArray)?.size ?: 0) - parsedMounts.size,
             sourceFormat = sourceFormat
         )
     }
@@ -171,7 +174,7 @@ object PortableSettingsCodec {
                 continue
             }
             val key = "$baseUrl::$rootPath"
-            if (!plannedKeys.add(key)) {
+            if (existingByKey[key]?.let { it.username != raw.username.trim() } == true || !plannedKeys.add(key)) {
                 skipped++
                 continue
             }

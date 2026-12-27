@@ -136,33 +136,24 @@ class PanAuthCookieBridge(
             val cleared = if (manager == null) {
                 false
             } else {
-                suspendCancellableCoroutine { continuation ->
-                    var finished = false
-                    fun finish(value: Boolean) {
-                        if (finished) return
-                        finished = true
-                        if (continuation.isActive) {
-                            continuation.resumeWith(Result.success(value))
-                        }
-                    }
-                    try {
-                        manager.removeAllCookies { allRemoved ->
-                            try {
-                                manager.removeSessionCookies { sessionRemoved ->
-                                    runCatching { manager.flush() }
-                                    runCatching { WebStorage.getInstance().deleteAllData() }
-                                    finish(allRemoved || sessionRemoved)
+                kotlinx.coroutines.withTimeoutOrNull(4_000L) {
+                    suspendCancellableCoroutine<Boolean> { continuation ->
+                        try {
+                            // removeAllCookies includes session cookies. A false callback
+                            // only means that there were no cookies to remove.
+                            manager.removeAllCookies {
+                                if (continuation.isActive) {
+                                    continuation.resumeWith(Result.success(true))
                                 }
-                            } catch (_: Exception) {
-                                runCatching { WebStorage.getInstance().deleteAllData() }
-                                finish(allRemoved)
                             }
+                        } catch (_: Exception) {
+                            if (continuation.isActive) continuation.resumeWith(Result.success(false))
                         }
-                    } catch (_: Exception) {
-                        finish(false)
                     }
-                }
+                } ?: false
             }
+            runCatching { manager?.flush() }
+            runCatching { WebStorage.getInstance().deleteAllData() }
             runCatching { webView?.stopLoading() }
             runCatching { webView?.clearHistory() }
             runCatching { webView?.clearCache(true) }

@@ -192,7 +192,7 @@ class Pan123Driver(private val options: Pan123DriverOptions) : PanDriver {
                     updatedAtEpochMs = updatedAt,
                     parentId = parentId,
                     panId = PanId.PAN123,
-                    driverId = id
+                    driverId = this.id
                 )
             )
         }

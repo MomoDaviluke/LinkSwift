@@ -30,6 +30,7 @@ import type {
 } from '../shared/types';
 import { ClipboardWatcher, stripSensitiveQueryParams } from './clipboard-watcher';
 import type { IDownloadEngine } from './download/engine-interface';
+import { loadDownloadStateKey } from './download/download-state';
 import { UtilityDownloadEngineProxy } from './download/utility-engine-proxy';
 import { AliyunDriver, type AliyunCredentials } from './drivers/aliyun-driver';
 import { AuthWindowManager } from './drivers/auth-window';
@@ -639,6 +640,7 @@ function ensureCoreServices(): void {
   downloadManager = new UtilityDownloadEngineProxy({
     workerPath: join(__dirname, 'download-worker.js'),
     stateFilePath: join(userDataDir, 'downloads.json'),
+    stateKey: loadDownloadStateKey(join(userDataDir, 'downloads.key'), secretCipher),
     logDir,
     defaultDownloadDir: initialConfig.downloadDir,
     defaultThreads: initialConfig.defaultThreads,

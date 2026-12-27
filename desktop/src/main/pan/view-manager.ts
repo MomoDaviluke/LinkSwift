@@ -203,8 +203,25 @@ function clampBounds(bounds: PanBounds): PanBounds {
   };
 }
 
-function isValidUrlForPan(panId: PanId, url: string): boolean {
+function isSafePage(url: string): boolean {
   if (!isHttpUrl(url)) return false;
+  const parsed = new URL(url);
+  return !parsed.username && !parsed.password;
+}
+
+function isPanPage(url: string, owner?: PanId): boolean {
+  if (!isSafePage(url)) return false;
+  if (getPanByUrl(url)) return true;
+  if (!owner) return false;
+  const { hostname, protocol } = new URL(url);
+  // Login pages often live on a different subdomain of the owning provider.
+  return protocol === 'https:' && getPanMeta(owner).cookieDomains.some(
+    (domain) => hostname === domain || hostname.endsWith('.' + domain)
+  );
+}
+
+function isValidUrlForPan(panId: PanId, url: string): boolean {
+  if (!isSafePage(url)) return false;
   if (getPanByUrl(url)?.id === panId) return true;
   return getPanMeta(panId).shareUrlPatterns.some((re) => re.test(url));
 }
@@ -355,6 +372,8 @@ export class PanViewManager {
     this.panSession = session.fromPartition(PAN_SESSION_PARTITION);
     this.cleanUserAgent = buildCleanChromeUserAgent(this.panSession.getUserAgent());
     this.panSession.setUserAgent(this.cleanUserAgent);
+    this.panSession.setPermissionRequestHandler((_wc, _permission, callback) => callback(false));
+    this.panSession.setPermissionCheckHandler(() => false);
 
     for (const pan of PANS) {
       this.states.set(pan.id, {
@@ -453,15 +472,11 @@ export class PanViewManager {
     if (this.disposed) {
       return this.getState(panId);
     }
-    if (!isHttpUrl(url)) {
-      throw new Error('Only http:// and https:// URLs are allowed');
-    }
+    if (!isValidUrlForPan(panId, url)) throw new Error('网盘地址不受信任');
 
     const sanitizedCode = sanitizeExtractCode(extractCode);
     this.clearPendingAutofill(panId);
-    if (isValidUrlForPan(panId, url)) {
-      this.lastUrls.set(panId, url);
-    }
+    this.lastUrls.set(panId, url);
     if (sanitizedCode) {
       const token = ++this.autofillSeq;
       this.pendingAutofills.set(panId, {
@@ -488,16 +503,12 @@ export class PanViewManager {
   }
 
   async navigate(panId: PanId, url: string): Promise<void> {
-    if (!isHttpUrl(url)) {
-      throw new Error('Only http:// and https:// URLs are allowed');
-    }
+    if (!isValidUrlForPan(panId, url)) throw new Error('网盘地址不受信任');
     this.clearPendingAutofill(panId);
     const managed = this.ensureView(panId);
     managed.lastActiveAt = Date.now();
     this.touchLru(panId);
-    if (isValidUrlForPan(panId, url)) {
-      this.lastUrls.set(panId, url);
-    }
+    this.lastUrls.set(panId, url);
     if (!managed.view.webContents.isDestroyed()) {
       await managed.view.webContents.loadURL(url);
     }
@@ -705,7 +716,7 @@ export class PanViewManager {
   }
 
   openInTab(url: string, opts?: { active?: boolean }, sender?: WebContents): void {
-    if (!isHttpUrl(url)) return;
+    if (!isSafePage(url)) return;
     if (matchesScriptPattern(url)) {
       const parentPanId = sender ? this.resolvePanIdForSender(sender) : undefined;
       this.openSubWindow(url, parentPanId, opts?.active !== false);
@@ -731,14 +742,29 @@ export class PanViewManager {
     };
   }
 
-  private buildPopupWindowOpenHandler() {
+  private guardNavigation(wc: WebContents, owner?: PanId): void {
+    wc.on('will-navigate', (event) => {
+      const { url } = event;
+      if (url === 'about:blank' || isPanPage(url, owner)) return;
+      event.preventDefault();
+      if (isSafePage(url)) void shell.openExternal(url).catch(() => undefined);
+    });
+    wc.on('will-redirect', (event) => {
+      if (event.isMainFrame && !isPanPage(event.url, owner)) event.preventDefault();
+    });
+    wc.on('did-navigate', () => this.gmXhrService.abortAllForOwner(String(wc.id)));
+    wc.setWindowOpenHandler(this.buildPopupWindowOpenHandler(owner));
+  }
+
+  private buildPopupWindowOpenHandler(owner?: PanId) {
     return ({ url: nextUrl }: Electron.HandlerDetails): Electron.WindowOpenHandlerResponse => {
-      if (nextUrl === '' || nextUrl === 'about:blank' || isHttpUrl(nextUrl)) {
+      if (nextUrl === '' || nextUrl === 'about:blank' || isPanPage(nextUrl, owner)) {
         return {
           action: 'allow',
           overrideBrowserWindowOptions: this.createSubWindowOptions(true)
         };
       }
+      if (isSafePage(nextUrl)) void shell.openExternal(nextUrl).catch(() => undefined);
       return { action: 'deny' };
     };
   }
@@ -753,7 +779,7 @@ export class PanViewManager {
       this.subWindowOwners.set(subWin, parentPanId);
     }
 
-    wc.setWindowOpenHandler(this.buildPopupWindowOpenHandler());
+    this.guardNavigation(wc, parentPanId);
     wc.on('did-create-window', (childWin) => {
       this.attachSubWindowLifecycle(childWin, parentPanId);
     });
@@ -792,7 +818,7 @@ export class PanViewManager {
   }
 
   openSubWindow(url: string, parentPanId?: PanId, active = true): BrowserWindow | null {
-    if (this.disposed || !isHttpUrl(url)) return null;
+    if (this.disposed || !isPanPage(url, parentPanId)) return null;
 
     const subWin = new BrowserWindow(this.createSubWindowOptions(active));
     this.attachSubWindowLifecycle(subWin, parentPanId);
@@ -1083,7 +1109,7 @@ export class PanViewManager {
       }
     });
 
-    wc.setWindowOpenHandler(this.buildPopupWindowOpenHandler());
+    this.guardNavigation(wc, panId);
     wc.on('did-create-window', (childWin) => {
       this.attachSubWindowLifecycle(childWin, panId);
     });

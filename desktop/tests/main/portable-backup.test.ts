@@ -78,6 +78,8 @@ describe('portable-backup', () => {
     });
 
     const serialized = JSON.stringify(backup);
+    expect(backup.config.downloadDir).toBeUndefined();
+    expect(serialized).not.toContain('/downloads');
     expect(backup.schemaVersion).toBe(BACKUP_SCHEMA_VERSION);
     expect(backup.appVersion).toBe('2.0.0');
     expect(serialized).not.toContain('SUPER_SECRET_ARIA2_TOKEN');
@@ -133,6 +135,7 @@ describe('portable-backup', () => {
         { dirExists }
       );
       expect(patch.downloadDir).toBe('C:\\Users\\Me\\Downloads');
+      expect(patch.external?.idm?.dir).toBe(current.external.idm.dir);
       expect(patch.external?.idm?.exePath).toBe('C:\\Local\\IDMan.exe');
     }
     // dirExists must NEVER be called for UNC/device/relative paths (prevents Windows SMB NTLM leak)
@@ -210,6 +213,7 @@ describe('portable-backup', () => {
     );
 
     expect(patch.downloadDir).toBe('C:\\Users\\Me\\Downloads');
+    expect(patch.external?.aria2?.[0].dir).toBe(current.external.aria2[0].dir);
     expect(patch.theme).toBe('dark');
     expect(patch.defaultThreads).toBe(32);
     expect(patch.focusModeEnabled).toBe(true);
@@ -234,6 +238,8 @@ describe('portable-backup', () => {
       }
     ];
 
+    const conflict = planWebDavImport(existing, [{ ...existing[0], username: 'bob' }]);
+    expect(conflict).toEqual({ updates: [], additions: [], skipped: 1 });
     const plan = planWebDavImport(existing, [
       {
         name: 'Updated Name',

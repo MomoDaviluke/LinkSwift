@@ -88,6 +88,12 @@ class LanzouDriver(private val options: LanzouDriverOptions = LanzouDriverOption
     )
 
     private val client: OkHttpClient = options.httpClient.newBuilder()
+        .apply {
+            if (!options.allowCleartextTestHosts) dns(object : okhttp3.Dns {
+                override fun lookup(hostname: String) =
+                    com.linkswift.core.model.PublicAddress.checked(options.httpClient.dns.lookup(hostname))
+            })
+        }
         .apply { if (options.timeoutMs > 0L) callTimeout(options.timeoutMs, TimeUnit.MILLISECONDS) }
         .build()
     private val noRedirectClient: OkHttpClient = client.newBuilder()

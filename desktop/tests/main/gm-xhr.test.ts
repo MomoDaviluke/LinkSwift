@@ -356,6 +356,13 @@ describe('GmXhrService', () => {
     expect(parsed.custom).toBe('kept');
   });
 
+  it('bounds decoded response size and clears the owner request', async () => {
+    const service = new GmXhrService(undefined, { maxResponseBytes: 8 });
+    const events = await runXhr(service, { requestId: 'limit', method: 'GET', url: primary.baseUrl + '/gzip-json' });
+    expect(events.at(-1)?.type).toBe('error');
+    expect(service.activeCount).toBe(0);
+  });
+
   it('auto-decompresses gzip and populates both responseText and responseJson', async () => {
     const service = new GmXhrService();
 

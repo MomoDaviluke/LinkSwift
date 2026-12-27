@@ -153,13 +153,7 @@ object WebDavXml {
         return cleaned.ifEmpty { fallback }
     }
 
-    private fun originOf(uri: URI): String? {
-        val scheme = uri.scheme?.lowercase() ?: return null
-        val host = uri.host?.lowercase() ?: return null
-        if (scheme != "http" && scheme != "https") return null
-        val port = if (uri.port >= 0) ":${uri.port}" else ""
-        return "$scheme://$host$port"
-    }
+    private fun originOf(uri: URI): String? = runCatching { WebDavPath.originOf(uri.toString()) }.getOrNull()
 
     fun parseWebDavPropfindXml(xml: String, options: ParseWebDavPropfindOptions): List<DriveEntry> {
         if (xml.toByteArray(Charsets.UTF_8).size > MAX_WEBDAV_XML_BYTES) {

@@ -61,6 +61,7 @@ export interface GmXhrEvent {
 export interface GmXhrServiceOptions {
   maxRedirects?: number;
   defaultTimeoutMs?: number;
+  maxResponseBytes?: number;
 }
 
 type Decompressor = Gunzip | Inflate | BrotliDecompress;
@@ -274,12 +275,14 @@ export class GmXhrService {
   private readonly cookieBridge?: CookieBridge;
   private readonly maxRedirects: number;
   private readonly defaultTimeoutMs: number;
+  private readonly maxResponseBytes: number;
   private readonly active = new Map<string, ActiveRequestState>();
 
   constructor(cookieBridge?: CookieBridge, options: GmXhrServiceOptions = {}) {
     this.cookieBridge = cookieBridge;
     this.maxRedirects = Math.max(0, Math.floor(options.maxRedirects ?? DEFAULT_MAX_REDIRECTS));
-    this.defaultTimeoutMs = Math.max(0, Math.floor(options.defaultTimeoutMs ?? 0));
+    this.defaultTimeoutMs = Math.max(0, Math.floor(options.defaultTimeoutMs ?? 60_000));
+    this.maxResponseBytes = options.maxResponseBytes ?? 32 * 1024 * 1024;
   }
 
   get activeCount(): number {
@@ -742,6 +745,10 @@ export class GmXhrService {
       stream.on('data', (chunk: Buffer | string) => {
         if (state.aborted || state.settled) return;
         const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+        if (loaded + buf.byteLength > this.maxResponseBytes) {
+          onError(new Error('Response exceeds configured size limit'));
+          return;
+        }
         chunks.push(buf);
         loaded += buf.byteLength;
         state.emit({

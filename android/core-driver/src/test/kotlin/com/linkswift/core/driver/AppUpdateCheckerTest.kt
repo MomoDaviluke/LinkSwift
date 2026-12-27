@@ -71,7 +71,7 @@ class AppUpdateCheckerTest {
         htmlUrl: String = "https://github.com/MomoDaviluke/LinkSwift/releases/tag/$tagName",
         notes: String = "## 更新内容\n- 修复下载稳定性",
         publishedAt: String? = "2026-12-20T08:30:00Z",
-        assetsJson: String = """[{"name":"app-release.apk","browser_download_url":"https://github.com/MomoDaviluke/LinkSwift/releases/download/$tagName/app-release.apk","size":12345678}]"""
+        assetsJson: String = """[{"name":"app-release.apk","browser_download_url":"https://github.com/MomoDaviluke/LinkSwift/releases/download/$tagName/app-release.apk","size":12345678,"digest":"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}]"""
     ): String {
         val publishedField = if (publishedAt == null) "null" else "\"${jsonEscape(publishedAt)}\""
         return """
@@ -97,7 +97,7 @@ class AppUpdateCheckerTest {
             assetsJson = """[
               {"name":"app-release.apk","browser_download_url":"http://github.com/MomoDaviluke/LinkSwift/releases/download/v2.0.0/app-release.apk","size":1},
               {"name":"LinkSwift-2.0.0-windows.zip","browser_download_url":"https://github.com/MomoDaviluke/LinkSwift/releases/download/v2.0.0/LinkSwift-2.0.0-windows.zip","size":500},
-              {"name":"app-release.apk","browser_download_url":"https://github.com/MomoDaviluke/LinkSwift/releases/download/v2.0.0/app-release.apk","size":12345678}
+              {"name":"app-release.apk","browser_download_url":"https://github.com/MomoDaviluke/LinkSwift/releases/download/v2.0.0/app-release.apk","size":12345678,"digest":"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}
             ]"""
         )
         server.enqueue(ok(payload))
@@ -115,6 +115,7 @@ class AppUpdateCheckerTest {
             "https://github.com/MomoDaviluke/LinkSwift/releases/download/v2.0.0/app-release.apk",
             update.apkDownloadUrl
         )
+        assertEquals("sha256:" + "a".repeat(64), update.apkSha256)
         assertEquals(12345678L, update.apkSizeBytes)
         assertEquals("2026-12-20T08:30:00Z", update.publishedAt)
 

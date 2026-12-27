@@ -43,6 +43,7 @@ data class DownloadTask(
     val headers: Map<String, String> = emptyMap(),
     val panId: PanId? = null,
     val sourceRef: DownloadSourceRef? = null,
+    val expectedSha256: String? = null,
     val mirrorUrls: List<String> = emptyList(),
     val status: DownloadTaskStatus = DownloadTaskStatus.QUEUED,
     val totalBytes: Long = 0L,

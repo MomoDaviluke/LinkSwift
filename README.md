@@ -6,7 +6,7 @@
 
 **在 Windows 与 Android 上管理 10 个网盘和 WebDAV 下载，随时暂停、继续，查看每个任务的速度和进度。**
 
-[**下载 LinkSwift.exe**](https://github.com/MomoDaviluke/LinkSwift/releases/latest/download/LinkSwift.exe) · [更新记录](https://github.com/MomoDaviluke/LinkSwift/releases/latest) · [SHA-256 校验文件](https://github.com/MomoDaviluke/LinkSwift/releases/latest/download/SHA256SUMS.txt)
+[**下载 LinkSwift-Desktop-2.0.0-portable.exe**](https://github.com/MomoDaviluke/LinkSwift/releases/latest/download/LinkSwift-Desktop-2.0.0-portable.exe) · [更新记录](https://github.com/MomoDaviluke/LinkSwift/releases/latest) · [SHA-256 校验文件](https://github.com/MomoDaviluke/LinkSwift/releases/latest/download/SHA256SUMS.txt)
 
 Windows 10 / 11 x64（桌面免安装）　·　Android 8.0+ / API 26+　·　个人维护分支
 
@@ -18,11 +18,11 @@ Windows 10 / 11 x64（桌面免安装）　·　Android 8.0+ / API 26+　·　�
 
 ## 开始使用
 
-1. 从本仓库的 [发布页](https://github.com/MomoDaviluke/LinkSwift/releases/latest) 下载 `LinkSwift.exe`，双击启动。更新时先从系统托盘退出旧版，替换程序即可。
+1. 从本仓库的 [发布页](https://github.com/MomoDaviluke/LinkSwift/releases/latest) 下载 `LinkSwift-Desktop-2.0.0-portable.exe`，双击启动。更新时先从系统托盘退出旧版，替换程序即可。
 2. 选择网盘并登录，或按 `Ctrl + K` 粘贴分享链接或 HTTP 直链。使用 WebDAV 时，可以连接 NAS 或 OpenList（AList）。
 3. 在下载中心查看任务。点击文件名展开详情，可查看实际连接数、目标并发、估算的单连接均速和重试次数。
 
-当前便携版为 **2.0.0 修订版 2**，未做代码签名。可在下载目录用 PowerShell 执行 `Get-FileHash .\LinkSwift.exe -Algorithm SHA256`，与发布页的校验文件比对。
+当前便携版为 **2.0.0 修订版 4**，未做代码签名。可在下载目录用 PowerShell 执行 `Get-FileHash .\LinkSwift-Desktop-2.0.0-portable.exe -Algorithm SHA256`，与发布页的校验文件比对。
 
 ## 本次更新
 
@@ -73,16 +73,16 @@ LinkSwift Android 原生版是独立的纯原生应用（`android/`，`minSdk = 
 | `:core-auth` | Android Keystore `AES-256-GCM` 凭据加密（`SecretCipher` / `SecretCodec` / `AndroidKeystoreCipher`）、每盘独立分区 Cookie 隔离（`IsolatedCookieStore` / `PanCookieJar`）、`DriverAuthStore`、`WebDavMountStore`（最多 16 挂载）、双端无密配置编解码 `PortableSettingsCodec` |
 | `:core-download` | `ChunkedDownloadEngine` 多线程分片断点续传、`AdaptiveConcurrencyController` 自适应并发、`TokenBucketRateLimiter` 全局限速/专注限速、`DownloadForegroundService(dataSync)` 前台服务、`DownloadExportManager` 导出（API 29+ `MediaStore.Downloads`，API 26–28 公共下载目录），支持 `Download/LinkSwift/<相对子目录>` 导出与旧任务兼容 |
 | `:core-driver` | `DriverRegistry`、`DriverLinkRefresher`（9 个目录型云盘 403/410 自动续链）、全 10 盘 + `WebDavDriver` + `DirectLinkDriver`、原生文件夹递归展开器 `FolderDownloadPlanner`、应用内更新检查 `AppUpdateChecker` |
-| `:app` | 单 Activity + Compose UI + `MainViewModel` + `StateFlow` + 手动依赖容器 `AppContainer`；一次性 WebView 登录（抓取 Cookie 后立即清空全局会话）、系统分享 `ACTION_SEND`、前台剪贴板检测、下载中心、设置/更新/双端配置反馈界面 |
+| `:app` | MainActivity + PanAuthActivity + Compose UI + `MainViewModel` + `StateFlow` + 手动依赖容器 `AppContainer`；一次性 WebView 登录（抓取 Cookie 后立即清空全局会话）、系统分享 `ACTION_SEND`、前台剪贴板检测、下载中心、设置/更新/双端配置反馈界面 |
 
 ### 已落地能力
 
-- **全 10 大网盘 + WebDAV + HTTP(S) 直链 + 蓝奏云原生分享直解**：百度、夸克、UC、阿里云盘、123 云盘、天翼云盘、移动云盘、迅雷云盘、光鸭云盘、蓝奏云共 10 个云盘全部原生驱动接入；蓝奏云支持免登录分享链接直解（支持提取码与多域名），WebDAV 支持 Basic Auth 与多挂载点（最多 16 个），HTTP(S) 直链直接校验入队。
+- **全 10 大网盘 + WebDAV + HTTP(S) 直链 + 蓝奏云原生分享直解**：百度、夸克、UC、阿里云盘、123 云盘、天翼云盘、移动云盘、迅雷云盘、光鸭云盘、蓝奏云共 10 个云盘全部原生驱动接入；安卓端蓝奏云仅支持免登录单文件分享链接直解，桌面端另支持分享目录解析（支持提取码与多域名），WebDAV 支持 Basic Auth 与多挂载点（最多 16 个），HTTP(S) 直链直接校验入队。
 - **凭据与隐私安全**：Cookie / Token / WebDAV 密码落盘前经 `SecretCodec` 加密（Android Keystore AES-256-GCM，不可用时按 scope 去重告警）；每个网盘使用独立 Cookie 分区与独立 `OkHttpClient`；日志、异常、无密配置与导出文件均统一脱敏，不打印或携带 Cookie、Token、密码原文及 URL 内嵌凭据。
 - **多线程分片下载与系统集成**：Range 分片并发、断点续传（`.part` + 原子 `.meta.json`）、慢分片拆半窃取、403/410 自动续链、429/连接重置退避、自适应并发与全局限速/专注限速、仅 Wi-Fi 下载；下载活跃时由 Android 14/15 `ForegroundService(dataSync)` 配合按需 `WakeLock` / `WifiLock` 保活，完成后经 `MediaStore` 原子导出到公共下载目录。
 - **原生文件夹递归下载**：`FolderDownloadPlanner` 对任意可浏览驱动（9 个目录型云盘 + WebDAV）执行 BFS 递归遍历：完整游标翻页、已访问目录防环、每页协作取消、路径逐段消毒（过滤 `..`/绝对路径/非法字符）、安全上限（8 层目录 / 500 文件 / 单目录 50 页）与进度回调；`FolderDownloadPlan` 结果按 `relativeSubdir`（如 `Course/Week1`）批量入队并透传 `sourceRef(fileId)` 支持自动续链，导出时自动创建 `Download/LinkSwift/Course/Week1` 子目录。目录浏览页文件夹行提供「下载文件夹」按钮、扫描进度条与取消按钮，空目录/截断/跳过目录如实提示。
 - **系统分享与剪贴板**：注册 `ACTION_SEND`（`text/plain`）接收微信/贴吧/论坛分享文案，解析网盘链接、提取码与直链；应用回到前台时按设置检测剪贴板并去重提示，蓝奏云分享文案可直接解析入队。
-- **手机 ↔ 桌面无密配置双向互通**：导出桌面端可识别的标准无密 JSON（`schemaVersion` / `exportedAt` / `appVersion` / `config` / `webdavMounts` / `ledger`）并保留 `androidSettings` 扩展段；导入自动识别桌面备份、旧版 Android（`settings`）与新版 Android（`androidSettings` + `config`）三种结构，映射并发/线程、限速、专注限速、主题、自适应并发等设置；WebDAV 挂载按同源同根匹配合并，保留本机已加密密码，URL 清洗剥离内嵌凭据与敏感查询参数；纯桌面备份不会覆盖 Android 专属的 `wifiOnly` 等本机设置。
+- **手机 ↔ 桌面无密配置双向互通**：导出桌面端可识别的标准无密 JSON（`schemaVersion` / `exportedAt` / `appVersion` / `config` / `webdavMounts` / `ledger`）并保留 `androidSettings` 扩展段；导入自动识别桌面备份、旧版 Android（`settings`）与新版 Android（`androidSettings` + `config`）三种结构，映射并发/线程、限速、专注限速、主题、自适应并发等设置；WebDAV 挂载按地址和根目录匹配，用户名相同才合并并保留本机密码，账号冲突时跳过并计数，URL 清洗剥离内嵌凭据与敏感查询参数；纯桌面备份不会覆盖 Android 专属的 `wifiOnly` 等本机设置。
 - **应用内版本更新检查**：`SemVer` 严格解析版本并按 SemVer 2.0.0 比较；`AppUpdateChecker` 仅访问 `https://api.github.com/repos/MomoDaviluke/LinkSwift/releases/latest`，不发送任何 GitHub Token，`html_url` 与 `.apk` 资产链接强制 GitHub HTTPS 主机白名单；结果分为 `UpToDate` / `UpdateAvailable` / `NoReleaseYet` / `Failed`（错误文案固定脱敏），内存缓存 10 分钟并支持强制刷新；设置页展示当前版本、检查更新、新版本说明摘要、「打开 Release 页面」与（通过白名单复验后）「下载新版 APK」多线程入队。
 - **Android CI 与本地构建**：`.github/workflows/android-ci.yml` 在 `ubuntu-latest` + JDK 21 下执行全模块单测、`:app:lintDebug` 与 `:app:assembleDebug`（最小 `contents: read` 权限，不触碰桌面 CI）；Release 签名通过环境变量或本机 `android/local.properties` 安全注入（密钥文件不入库），未配置时产出 `app-release-unsigned.apk`。
 
@@ -147,8 +147,8 @@ flowchart LR
 
 ## 安全与隐私设计
 
-- **主进程加密存储**：所有网盘 Token 与 WebDAV 密码通过 Electron `safeStorage` 在主进程加密落盘，绝不回传渲染层、错误弹窗、诊断日志、`downloads.json`、`.meta.json` 或备份文件。
-- **严格隔离与校验**：渲染层与共享层零 `node:*` 引用，所有 IPC 强制校验发送者与入参；下载直链校验 HTTPS 白名单主机，拒绝嵌入凭据与私网/回环地址；WebDAV 零依赖 XML 解析器防 XXE 与路径穿越。
+- **下载任务加密**　Windows 通过 Electron `safeStorage` 保护任务密钥，使用 AES-256-GCM 加密保存下载地址和鉴权头，支持重启续传。系统密钥不可用时，新任务只保存脱敏信息，已有密文保留。旧版已移除的凭据需要重新提供。
+- **严格隔离与校验**：渲染层与共享层零 `node:*` 引用，所有 IPC 强制校验发送者与入参；网盘驱动按服务商策略校验直链，手动下载允许 HTTP(S)，拒绝 URL 内嵌凭据；WebDAV 零依赖 XML 解析器防 XXE 与路径穿越。
 - **备份导入防护**：单句柄有界读取（上限 `4 MiB`），绝不导入外部可执行文件路径（`idm.exePath`），拦截 UNC/设备/相对路径防止 SMB 凭据探测。
 
 ---
@@ -167,7 +167,7 @@ npm run dev
 
 # 3. 运行类型检查、全量单元测试与真实 Electron 离线验收
 npm run typecheck
-npm test
+npm test  # pretest 自动同步 vendor 资源
 npm run build
 npm run test:desktop
 

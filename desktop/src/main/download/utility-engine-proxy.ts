@@ -167,6 +167,7 @@ export class UtilityDownloadEngineProxy implements IDownloadEngine {
 
     this.currentConfig = {
       stateFilePath: options.stateFilePath,
+      stateKey: options.stateKey,
       logDir: options.logDir,
       defaultDownloadDir: options.defaultDownloadDir,
       defaultThreads: options.defaultThreads,

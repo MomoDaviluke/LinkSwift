@@ -110,6 +110,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     private val clipboardWatcher = ClipboardLinkWatcher()
     private var browseJob: Job? = null
+    private var loadMoreJob: Job? = null
     private var folderPlanJob: Job? = null
     private var updateCheckJob: Job? = null
 
@@ -170,13 +171,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         savePanTokenCredentials(PanId.BAIDU, TokenCredentialInput(accessToken = rawToken))
     }
 
-    fun savePanTokenCredentials(panId: PanId, input: TokenCredentialInput) {
+    fun savePanTokenCredentials(panId: PanId, input: TokenCredentialInput, onSaved: () -> Unit = {}) {
         viewModelScope.launch {
             try {
                 withContext(Dispatchers.IO) {
                     container.credentialStore.saveTokenCredentials(panId, input)
                 }
                 refreshDriveState()
+                onSaved()
                 showMessage("${panId.displayName} 凭据已加密保存")
             } catch (e: IllegalArgumentException) {
                 showMessage(e.message ?: "凭据格式不合法")
@@ -290,13 +292,16 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun closeBrowser() {
+        loadMoreJob?.cancel()
         browseJob?.cancel()
         browseJob = null
         _browser.value = null
     }
 
     private fun loadPage(driverId: String, dirId: String?) {
+        loadMoreJob?.cancel()
         browseJob?.cancel()
+        _browser.value = _browser.value?.copy(loadingMore = false)
         val driver = container.driverRegistry.getById(driverId)
         if (driver == null) {
             val cur = _browser.value
@@ -343,11 +348,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         if (current.loadingMore || current.loading) return
         val driver = container.driverRegistry.getById(current.driverId) ?: return
         _browser.value = current.copy(loadingMore = true, error = null)
-        viewModelScope.launch {
+        loadMoreJob = viewModelScope.launch {
             try {
                 val next = withContext(Dispatchers.IO) { driver.listDir(current.page.dirId, cursor) }
                 val latest = _browser.value
-                if (latest == null || latest.driverId != current.driverId) return@launch
+                if (latest == null || latest.page !== current.page || latest.driverId != current.driverId) return@launch
                 _browser.value = latest.copy(
                     page = latest.page.copy(
                         entries = latest.page.entries + next.entries,
@@ -356,14 +361,16 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     ),
                     loadingMore = false
                 )
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: DriverError) {
                 val latest = _browser.value
-                if (latest != null && latest.driverId == current.driverId) {
+                if (latest != null && latest.page === current.page && latest.driverId == current.driverId) {
                     _browser.value = latest.copy(loadingMore = false, error = e.message ?: "加载更多失败")
                 }
             } catch (_: Exception) {
                 val latest = _browser.value
-                if (latest != null && latest.driverId == current.driverId) {
+                if (latest != null && latest.page === current.page && latest.driverId == current.driverId) {
                     _browser.value = latest.copy(loadingMore = false, error = "加载更多失败")
                 }
             }
@@ -695,7 +702,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         updateCheckJob = job
     }
 
-    fun enqueueUpdateApk(apkUrl: String, tagName: String) {
+    fun enqueueUpdateApk(apkUrl: String, tagName: String, sha256: String?) {
         val trustedUrl = UpdateApkDownloads.trustedDownloadUrl(apkUrl)
         if (trustedUrl == null) {
             showMessage("更新安装包地址不在可信 GitHub 白名单内，已拒绝下载")
@@ -707,6 +714,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     container.downloadManager.enqueue(
                         EnqueueDownloadRequest(
                             url = trustedUrl,
+                            expectedSha256 = sha256,
                             fileName = UpdateApkDownloads.apkFileName(tagName),
                             panId = PanId.DIRECT,
                             threads = PanId.DIRECT.defaultThreads
@@ -756,16 +764,25 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         container.webDavMountStore.listPublic(),
                         payload.webdavMounts
                     )
-                    for (input in plan.updates + plan.additions) {
-                        container.upsertWebDavMount(input)
+                    var updated = 0
+                    var added = 0
+                    for (mount in plan.updates + plan.additions) {
+                        try {
+                            container.upsertWebDavMount(mount)
+                            if (mount.id == null) added++ else updated++
+                        } catch (e: CancellationException) {
+                            throw e
+                        } catch (_: Exception) {
+                            // Unsuccessful records are included in the skipped count below.
+                        }
                     }
                     PortableConfigFeedback.describeImport(
                         sourceFormat = payload.sourceFormat,
                         previous = previous,
                         imported = imported,
-                        updatedMounts = plan.updates.size,
-                        addedMounts = plan.additions.size,
-                        skippedMounts = plan.skipped
+                        updatedMounts = updated,
+                        addedMounts = added,
+                        skippedMounts = payload.droppedCount + payload.webdavMounts.size - updated - added
                     ).message
                 }
                 refreshDriveState()

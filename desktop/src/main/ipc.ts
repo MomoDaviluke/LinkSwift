@@ -1,7 +1,7 @@
 import { linkResult, parseTrace, requestMode } from './pan/link-diagnostics';
 import { randomUUID } from 'node:crypto';
 import { mkdir, open, writeFile } from 'node:fs/promises';
-import { existsSync, statSync } from 'node:fs';
+import { existsSync } from 'node:fs';
 import { isAbsolute, join, relative, resolve, sep } from 'node:path';
 import {
   app,
@@ -980,17 +980,7 @@ export function registerIpcHandlers(deps: RegisterIpcDeps): IpcBridgeHandle {
 
       const backup = parsePortableBackup(rawText);
 
-      const configPatch = mergeImportedConfig(configStore.get(), backup.config, {
-        dirExists: (targetPath) => {
-          const valid = validateLocalPath(targetPath);
-          if (!valid) return false;
-          try {
-            return statSync(valid).isDirectory();
-          } catch {
-            return false;
-          }
-        }
-      });
+      const configPatch = mergeImportedConfig(configStore.get(), backup.config);
       const updatedConfig = await configStore.update(configPatch);
       nativeTheme.themeSource = updatedConfig.theme;
       downloadManager.updateSettings({
@@ -1631,19 +1621,23 @@ export function registerIpcHandlers(deps: RegisterIpcDeps): IpcBridgeHandle {
   // ==================== Download Channels (Main Shell Only) ====================
 
   handleMain('download:enqueue', async (_event, rawInput) => {
-    if (!isPlainRecord(rawInput) || typeof rawInput.url !== 'string' || !isHttpUrl(rawInput.url)) {
+    if (!isPlainRecord(rawInput)) throw new Error('下载参数无效');
+    const safeUrl = validateSafeHttpUrl(rawInput.url);
+    if (!safeUrl) {
       throw new Error('Invalid download input: valid http(s) url required');
     }
+    const saveDir = rawInput.saveDir == null || rawInput.saveDir === '' ? undefined : validateLocalPath(rawInput.saveDir);
+    if (saveDir === null) throw new Error('保存目录无效，请选择本机绝对路径');
     const mirrorUrls = parseMirrorUrls(rawInput.mirrorUrls);
     const sourceRef = sanitizeDownloadSourceRef(
       rawInput.sourceRef,
       isValidPanId(rawInput.panId) ? rawInput.panId : undefined
     );
     const input: EnqueueDownloadInput = {
-      url: rawInput.url,
+      url: safeUrl,
       ...(mirrorUrls !== undefined ? { mirrorUrls } : {}),
       ...(typeof rawInput.filename === 'string' ? { filename: rawInput.filename } : {}),
-      ...(typeof rawInput.saveDir === 'string' ? { saveDir: rawInput.saveDir } : {}),
+      ...(saveDir ? { saveDir } : {}),
       ...(typeof rawInput.size === 'number' && Number.isFinite(rawInput.size)
         ? { size: rawInput.size }
         : {}),
@@ -1666,19 +1660,16 @@ export function registerIpcHandlers(deps: RegisterIpcDeps): IpcBridgeHandle {
   handleMain('download:retry', (_event, id) => downloadManager.retry(String(id ?? '')));
 
   handleMain('download:update-url', async (_event, rawInput) => {
-    if (
-      !isPlainRecord(rawInput) ||
-      typeof rawInput.id !== 'string' ||
-      typeof rawInput.url !== 'string' ||
-      !isHttpUrl(rawInput.url)
-    ) {
+    if (!isPlainRecord(rawInput)) throw new Error('下载参数无效');
+    const safeUrl = validateSafeHttpUrl(rawInput.url);
+    if (typeof rawInput.id !== 'string' || !safeUrl) {
       throw new Error('Invalid update-url input');
     }
     const mirrorUrls = parseMirrorUrls(rawInput.mirrorUrls);
     const headers = pickStringHeaders(rawInput.headers);
     const input: UpdateTaskUrlInput = {
       id: rawInput.id,
-      url: rawInput.url,
+      url: safeUrl,
       ...(mirrorUrls !== undefined ? { mirrorUrls } : {}),
       ...(headers !== undefined ? { headers } : {})
     };
@@ -2005,7 +1996,9 @@ export function registerIpcHandlers(deps: RegisterIpcDeps): IpcBridgeHandle {
   });
 
   handlePan('gm:enqueue-download', async (event, rawInput): Promise<DownloadTaskSnapshot> => {
-    if (!isPlainRecord(rawInput) || typeof rawInput.url !== 'string' || !isHttpUrl(rawInput.url)) {
+    if (!isPlainRecord(rawInput)) throw new Error('下载参数无效');
+    const safeUrl = validateSafeHttpUrl(rawInput.url);
+    if (!safeUrl) {
       throw new Error('Invalid gm:enqueue-download input');
     }
     const panId = isValidPanId(rawInput.panId)
@@ -2017,7 +2010,7 @@ export function registerIpcHandlers(deps: RegisterIpcDeps): IpcBridgeHandle {
     const explicitCookieSuppressed =
       explicitCookieKey !== undefined && headers[explicitCookieKey].trim() === '';
     if (!explicitCookieSuppressed && typeof viewManager.getCookieHeader === 'function') {
-      const sessionCookie = await viewManager.getCookieHeader(rawInput.url).catch(() => '');
+      const sessionCookie = await viewManager.getCookieHeader(safeUrl).catch(() => '');
       if (sessionCookie) {
         const explicitCookie = explicitCookieKey ? headers[explicitCookieKey] : undefined;
         const mergedCookie = mergeCookieHeaders(sessionCookie, explicitCookie);
@@ -2033,7 +2026,7 @@ export function registerIpcHandlers(deps: RegisterIpcDeps): IpcBridgeHandle {
     }
     const sourceRef = sanitizeDownloadSourceRef(rawInput.sourceRef, panId);
     const input: EnqueueDownloadInput = {
-      url: rawInput.url,
+      url: safeUrl,
       ...(mirrorUrls !== undefined ? { mirrorUrls } : {}),
       filename: typeof rawInput.filename === 'string' ? rawInput.filename : undefined,
       size:

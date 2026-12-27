@@ -11,6 +11,7 @@
     "dev": "node scripts/sync-vendor.mjs && electron-vite dev",
     "build": "node scripts/sync-vendor.mjs && electron-vite build",
     "typecheck": "tsc --noEmit -p tsconfig.node.json && tsc --noEmit -p tsconfig.web.json",
+    "pretest": "npm run sync-vendor",
     "test": "vitest run",
     "test:desktop": "node tests/desktop/run.mjs",
     "pack:dir": "npm run build && electron-builder --win --dir",

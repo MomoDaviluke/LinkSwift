@@ -1,3 +1,4 @@
+import { decryptTask, encryptTask, STATE_PREFIX } from './download-state';
 import { DownloadLog } from './download-log';
 import { randomUUID } from 'node:crypto';
 import { unlink } from 'node:fs/promises';
@@ -35,6 +36,7 @@ export type { DownloadManagerSettingsPatch } from './engine-interface';
 
 export interface DownloadManagerOptions {
   stateFilePath: string;
+  stateKey?: string;
   logDir?: string;
   defaultDownloadDir: string;
   defaultThreads: number;
@@ -195,6 +197,8 @@ export class DownloadManager implements IDownloadEngine {
   private adaptiveConcurrency: boolean;
   private archiveByPan: boolean;
 
+  private readonly stateKey?: Buffer;
+  private readonly lockedRecords: string[] = [];
   private readonly tasks = new Map<string, DownloadTaskSnapshot>();
   private readonly preferSuggestedById = new Map<string, boolean>();
   private readonly queue: string[] = [];
@@ -209,6 +213,7 @@ export class DownloadManager implements IDownloadEngine {
 
   constructor(options: DownloadManagerOptions) {
     if (options.logDir) this.log = new DownloadLog(options.logDir);
+    this.stateKey = options.stateKey ? Buffer.from(options.stateKey, 'base64') : undefined;
     this.stateWriter = new AtomicJsonWriter(options.stateFilePath);
     this.defaultDownloadDir = options.defaultDownloadDir;
     this.defaultThreads = normalizeThreads(options.defaultThreads, 8);
@@ -739,7 +744,18 @@ export class DownloadManager implements IDownloadEngine {
     if (!Array.isArray(raw)) return;
 
     const now = Date.now();
-    for (const item of raw) {
+    for (const record of raw) {
+      let item: unknown = record;
+      if (typeof record === 'string' && record.startsWith(STATE_PREFIX)) {
+        try {
+          if (!this.stateKey) throw new Error();
+          item = decryptTask(record, this.stateKey);
+        } catch {
+          // A temporarily locked profile must not destroy recoverable tasks on shutdown.
+          this.lockedRecords.push(record);
+          continue;
+        }
+      }
       if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
       const rec = item as Record<string, unknown>;
 
@@ -921,8 +937,12 @@ export class DownloadManager implements IDownloadEngine {
     await removeDownloadFile(metaPath);
   }
 
-  private listForDisk(): DownloadTaskSnapshot[] {
-    return Array.from(this.tasks.values(), (task) => redactTaskForDisk(task));
+  private listForDisk(): Array<DownloadTaskSnapshot | string> {
+    const records: Array<DownloadTaskSnapshot | string> = [...this.lockedRecords];
+    for (const task of this.tasks.values()) {
+      records.push(this.stateKey ? encryptTask(task, this.stateKey) : redactTaskForDisk(task));
+    }
+    return records;
   }
 
   private schedulePersist(): void {

@@ -141,8 +141,9 @@ export function NativeDriveView({
   const [selectedIds, setSelectedIds] = useState<Set<string>>(() => new Set());
   const [downloadBusyIds, setDownloadBusyIds] = useState<Set<string>>(() => new Set());
   const [batchDownloading, setBatchDownloading] = useState(false);
-  const [folderBusyIds, setFolderBusyIds] = useState<Set<string>>(() => new Set());
+  const folderOwners = useRef(new Map<string, string>());
   const [folderJobs, setFolderJobs] = useState<FolderJobMap>({});
+  const folderBusyIds = new Set(Object.values(folderJobs).map((job) => job.entryId));
   const [folderResult, setFolderResult] = useState<{
     folderName: string;
     ok: boolean;
@@ -319,7 +320,7 @@ export function NativeDriveView({
     setSelectedIds(new Set());
     setDownloadBusyIds(new Set());
     setBatchDownloading(false);
-    setFolderBusyIds(new Set());
+    folderOwners.current.clear();
     setFolderJobs({});
     folderJobsRef.current = {};
     setFolderResult(null);
@@ -761,15 +762,13 @@ export function NativeDriveView({
 
   const handleDownloadFolder = async (entry: NativeFileEntry) => {
     const api = window.linkswift?.driver;
-    if (!api || !entry.isDir || !entry.id || folderBusyIds.has(entry.id)) return;
+    if (!api || !entry.isDir || !entry.id || folderOwners.current.has(entry.id)) return;
     const targetDriverId = driverIdRef.current;
     const jobId = `fd-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
 
-    setFolderBusyIds((prev) => {
-      const next = new Set(prev);
-      next.add(entry.id);
-      return next;
-    });
+    folderOwners.current.set(entry.id, jobId);
+    const ownsJob = () => mountedRef.current && driverIdRef.current === targetDriverId &&
+      folderOwners.current.get(entry.id) === jobId;
     setFolderResult(null);
     setFolderJobs((prev) =>
       upsertFolderJob(prev, {
@@ -790,7 +789,7 @@ export function NativeDriveView({
         entry,
         jobId
       });
-      if (!mountedRef.current || driverIdRef.current !== targetDriverId) return;
+      if (!ownsJob()) return;
 
       const warnings = Array.isArray(result.warnings) ? result.warnings : [];
       if (result.canceled) {
@@ -845,18 +844,13 @@ export function NativeDriveView({
         onEnqueued?.();
       }
     } catch (err) {
-      if (!mountedRef.current || driverIdRef.current !== targetDriverId) return;
+      if (!ownsJob()) return;
       const message = toSafeMessage(err, '展开文件夹失败，请稍后重试');
       setFolderResult({ folderName: entry.name, ok: false, text: message, warnings: [] });
       onShowToast({ level: 'error', text: message });
     } finally {
-      if (mountedRef.current && driverIdRef.current === targetDriverId) {
-        setFolderBusyIds((prev) => {
-          if (!prev.has(entry.id)) return prev;
-          const next = new Set(prev);
-          next.delete(entry.id);
-          return next;
-        });
+      if (ownsJob()) {
+        folderOwners.current.delete(entry.id);
         setFolderJobs((prev) => removeFolderJob(prev, jobId));
       }
     }

@@ -132,6 +132,8 @@ const mockState = vi.hoisted(() => {
     cookies: new MockCookies(),
     getUserAgent: () => 'Mozilla/5.0 Electron/34.0.0 Chrome/132.0.0.0 Safari/537.36',
     setUserAgent: vi.fn(),
+    setPermissionCheckHandler: vi.fn(),
+    setPermissionRequestHandler: vi.fn(),
     clearCache: vi.fn(async () => undefined),
     webRequest: {
       onHeadersReceived: vi.fn()
@@ -206,6 +208,29 @@ describe('PanViewManager hibernation & share autofill', () => {
 
   afterEach(() => {
     vi.useRealTimers();
+  });
+
+  it('protects embedded views against foreign pages and clears old requests', async () => {
+    const { manager, gmXhrService } = createManager();
+    await manager.switchPan('baidu');
+    const wc = mockState.createdViews[0].webContents;
+    const foreign = 'https://pan.baidu.com.example.net/';
+    const event = { url: foreign, preventDefault: vi.fn() };
+    wc.emit('will-navigate', event);
+    expect(event.preventDefault).toHaveBeenCalledOnce();
+    wc.emit('will-redirect', { ...event, isMainFrame: true });
+    wc.emit('will-redirect', { ...event, isMainFrame: false });
+    wc.emit('will-navigate', { ...event, url: 'https://passport.baidu.com/' });
+    expect(event.preventDefault).toHaveBeenCalledTimes(2);
+    await expect(manager.navigate('baidu', foreign)).rejects.toThrow();
+    expect(wc.setWindowOpenHandler.mock.calls[0][0]({ url: foreign }).action).toBe('deny');
+    expect(mockState.mockSession.setPermissionCheckHandler.mock.calls[0][0](wc, 'media')).toBe(false);
+    const permission = vi.fn();
+    mockState.mockSession.setPermissionRequestHandler.mock.calls[0][0](wc, 'clipboard-read', permission);
+    expect(permission).toHaveBeenCalledWith(false);
+    wc.emit('did-navigate');
+    expect(gmXhrService.abortAllForOwner).toHaveBeenCalledWith(String(wc.id));
+    manager.disposeAll();
   });
 
   it('enables backgroundThrottling, tracks mounted state, and mutes detached views', async () => {

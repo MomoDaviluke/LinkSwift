@@ -28,6 +28,17 @@ import java.util.Collections
 import java.util.concurrent.TimeUnit
 
 class WebDavDriverTest {
+    @Test
+    fun absoluteDefaultPortMatchesMount() {
+        val xml = """<d:multistatus xmlns:d="DAV:"><d:response>
+            <d:href>https://dav.example.com:443/dav/document.txt</d:href>
+            <d:propstat><d:prop><d:displayname>document.txt</d:displayname></d:prop>
+            <d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response></d:multistatus>"""
+        val entries = WebDavXml.parseWebDavPropfindXml(xml,
+            ParseWebDavPropfindOptions("webdav:x", "https://dav.example.com/dav", "/", "/"))
+        assertEquals("document.txt", entries.single().name)
+    }
+
     @get:Rule
     val temp = TemporaryFolder()
 

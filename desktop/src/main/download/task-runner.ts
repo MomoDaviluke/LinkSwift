@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import { mkdir, open, rename, stat, unlink, type FileHandle } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
@@ -57,7 +58,12 @@ export interface TaskRunnerOptions {
   onSnapshot?: (snapshot: DownloadTaskSnapshot) => void;
 }
 
+function resumeIdentity(task: DownloadTaskSnapshot): string {
+  return createHash('sha256').update(JSON.stringify([task.url, task.finalUrl])).digest('hex');
+}
+
 interface TaskMetaFile {
+  resumeIdentity?: string;
   version: 1;
   id: string;
   url: string;
@@ -696,9 +702,9 @@ export class TaskRunner {
       const resumeState = await this.loadValidResumeState();
       let openingExistingPart = false;
 
-      if (resumeState && resumeState.url === this.snapshot.url && resumeState.finalUrl) {
+      if (resumeState && this.snapshot.finalUrl && resumeState.resumeIdentity === resumeIdentity(this.snapshot)) {
         // Same URL + valid .meta.json & .part -> resume directly without redundant probe
-        this.applyResumeState(resumeState, resumeState.finalUrl);
+        this.applyResumeState(resumeState, this.snapshot.finalUrl);
         openingExistingPart = true;
       } else {
         this.snapshot.status = 'probing';
@@ -2568,6 +2574,7 @@ export class TaskRunner {
     return {
       version: 1,
       id: this.snapshot.id,
+      resumeIdentity: resumeIdentity(this.snapshot),
       url: scrubUrlSecrets(this.snapshot.url),
       finalUrl: this.snapshot.finalUrl ? scrubUrlSecrets(this.snapshot.finalUrl) : undefined,
       filename: this.snapshot.filename,

@@ -135,6 +135,7 @@ class DownloadExportManager(private val context: Context) : DownloadExporter {
         }
     }
 
+    @androidx.annotation.RequiresApi(Build.VERSION_CODES.Q)
     private fun exportWithMediaStore(
         part: File,
         desiredName: String,
@@ -175,6 +176,7 @@ class DownloadExportManager(private val context: Context) : DownloadExporter {
         )
     }
 
+    @androidx.annotation.RequiresApi(Build.VERSION_CODES.Q)
     private fun uniqueMediaStoreName(desiredName: String, relativePath: String): String {
         val resolver = appContext.contentResolver
         val lastDot = desiredName.lastIndexOf('.')

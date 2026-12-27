@@ -23,6 +23,15 @@ import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.long
 
 class PortableSettingsCodecTest {
+    @Test
+    fun countsInvalidMountsBeforePlanningImport() {
+        val payload = PortableSettingsCodec.decode(
+            """{"schemaVersion":1,"config":{},"webdavMounts":[null,{},{"name":"NAS","baseUrl":"https://dav.example.com"}]}"""
+        )
+        assertEquals(2, payload.droppedCount)
+        assertEquals(1, payload.webdavMounts.size)
+    }
+
     @get:Rule
     val temp = TemporaryFolder()
 
@@ -95,10 +104,13 @@ class PortableSettingsCodecTest {
             )
         )
         val imported = listOf(
-            PortableWebDavMount(name = "NAS updated", baseUrl = "https://dav.example.com/dav/", username = "alice2", rootPath = "/"),
+            PortableWebDavMount(name = "NAS updated", baseUrl = "https://dav.example.com/dav/", username = "alice", rootPath = "/"),
             PortableWebDavMount(name = "New DAV", baseUrl = "https://new.example.com/remote", username = "carol", rootPath = "/docs"),
             PortableWebDavMount(name = "Duplicate", baseUrl = "https://new.example.com/remote", username = "carol", rootPath = "/docs")
         )
+        val conflict = PortableSettingsCodec.planWebDavImport(mounts.listPublic(), listOf(imported.first().copy(username = "other")))
+        assertEquals(1, conflict.skipped)
+        assertTrue(conflict.updates.isEmpty())
         val plan = PortableSettingsCodec.planWebDavImport(mounts.listPublic(), imported)
         assertEquals(1, plan.updates.size)
         assertEquals(1, plan.additions.size)

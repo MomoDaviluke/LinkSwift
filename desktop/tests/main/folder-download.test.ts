@@ -336,6 +336,16 @@ describe('folder-download planner', () => {
     expect(plan.truncated).toBe(false);
   });
 
+  it('visits same-path sibling folders with distinct ids', async () => {
+    const { driver } = makeFakeDriver({ listings: {
+      root: [dirEntry('a', 'same'), dirEntry('b', 'same')],
+      a: [fileEntry('1', 'one')], b: [fileEntry('2', 'two')]
+    } });
+    const plan = await planFolderDownload(driver, dirEntry('root', 'Root'));
+    expect(plan.files.map(f => f.filename).sort()).toEqual(['one', 'two']);
+    expect(plan.skippedByCycle).toBe(0);
+  });
+
   it('stops cyclic directory graphs using visited directory ids and reports skipped dirs', async () => {
     const root = dirEntry('root', 'Loop', '/Loop');
     const { driver, calls } = makeFakeDriver({

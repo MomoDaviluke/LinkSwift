@@ -135,7 +135,7 @@ class ChunkedDownloadEngineTest {
         val url = server.url("/file?token=metaSecretValue").toString()
         val log = DiagnosticLog()
         val progress = Collections.synchronizedList(mutableListOf<EngineProgress>())
-        val engine = ChunkedDownloadEngine(client, diagnosticLog = log)
+        val engine = ChunkedDownloadEngine(client, allowLocalTestServer = true, diagnosticLog = log)
         val request = DownloadRequest(
             taskId = "task-range",
             url = url,
@@ -188,7 +188,7 @@ class ChunkedDownloadEngineTest {
             expectedSha256 = "0".repeat(64),
             workDir = folder
         )
-        val error = runCatching { ChunkedDownloadEngine(client).download(request) }.exceptionOrNull()
+        val error = runCatching { ChunkedDownloadEngine(client, allowLocalTestServer = true).download(request) }.exceptionOrNull()
         assertTrue(error is DownloadException)
         assertEquals(DownloadErrorCode.CHECKSUM_MISMATCH, (error as DownloadException).code)
         assertFalse(request.partFile.exists())
@@ -204,7 +204,7 @@ class ChunkedDownloadEngineTest {
         val saw206 = AtomicInteger(0)
         server.dispatcher = object : Dispatcher() {
             override fun dispatch(request: RecordedRequest): MockResponse {
-                if (request.method == "HEAD") return headResponse(data, rangeSupported = false)
+                if (request.method == "HEAD") return headResponse(data, rangeSupported = true)
                 getCount.incrementAndGet()
                 return MockResponse()
                     .setResponseCode(200)
@@ -222,7 +222,7 @@ class ChunkedDownloadEngineTest {
             progressIntervalMs = 40L,
             workDir = folder
         )
-        val result = ChunkedDownloadEngine(client).download(request) { progress.add(it) }
+        val result = ChunkedDownloadEngine(client, allowLocalTestServer = true).download(request) { progress.add(it) }
         assertFalse(result.supportsRange)
         assertEquals(expectedSha, result.sha256Hex)
         assertTrue(result.partFile.readBytes().contentEquals(data))
@@ -273,7 +273,7 @@ class ChunkedDownloadEngineTest {
         )
         val reached = CompletableDeferred<Unit>()
         val job = launch(Dispatchers.IO) {
-            ChunkedDownloadEngine(client).download(request) { progress ->
+            ChunkedDownloadEngine(client, allowLocalTestServer = true).download(request) { progress ->
                 if (progress.downloadedBytes >= 160L * 1024L) reached.complete(Unit)
             }
         }
@@ -292,7 +292,7 @@ class ChunkedDownloadEngineTest {
 
         slow.set(false)
         ranges.clear()
-        val result = ChunkedDownloadEngine(client).download(request)
+        val result = ChunkedDownloadEngine(client, allowLocalTestServer = true).download(request)
         assertTrue(result.partFile.readBytes().contentEquals(data))
         assertEquals(data.size.toLong(), result.downloadedBytes)
         assertEquals(expectedSha, result.sha256Hex)
@@ -368,7 +368,7 @@ class ChunkedDownloadEngineTest {
             segmentSizeBytes = 64L * 1024L,
             workDir = folder
         )
-        val result = ChunkedDownloadEngine(client, refreshProvider = provider, diagnosticLog = log)
+        val result = ChunkedDownloadEngine(client, allowLocalTestServer = true, refreshProvider = provider, diagnosticLog = log)
             .download(request)
 
         assertEquals(1, refreshCalls)
@@ -404,6 +404,7 @@ class ChunkedDownloadEngineTest {
                 if (request.method == "HEAD") return headResponse(data)
                 val parsed = parseRange(request.getHeader("Range"))
                     ?: return MockResponse().setResponseCode(416)
+                if (parsed.first == 0L && parsed.second == 0L) return rangeResponse(data, 0, 0)
                 timestamps.add(System.nanoTime())
                 if (attempts.incrementAndGet() == 1) {
                     return MockResponse()
@@ -425,7 +426,7 @@ class ChunkedDownloadEngineTest {
             progressIntervalMs = 40L,
             workDir = folder
         )
-        val result = ChunkedDownloadEngine(client).download(request)
+        val result = ChunkedDownloadEngine(client, allowLocalTestServer = true).download(request)
         assertEquals(2, attempts.get())
         assertTrue(result.throttleCount >= 1)
         assertTrue(result.partFile.readBytes().contentEquals(data))
@@ -470,12 +471,75 @@ class ChunkedDownloadEngineTest {
             progressIntervalMs = 30L,
             workDir = folder
         )
-        val result = ChunkedDownloadEngine(client).download(request)
+        val result = ChunkedDownloadEngine(client, allowLocalTestServer = true).download(request)
         assertTrue(result.partFile.readBytes().contentEquals(data))
         assertEquals(expectedSha, result.sha256Hex)
         val parsedRanges = ranges.mapNotNull { parseRange(it) }
         assertTrue("expected work stealing into multiple ranges, got $parsedRanges", parsedRanges.size >= 2)
         assertTrue("expected a stolen tail range, got $parsedRanges", parsedRanges.any { it.first > 0L })
+    }
+
+    @Test
+    fun redirectAndMirrorStripCredentialsAcrossPorts() = runBlocking {
+        MockWebServer().use { target ->
+            target.start()
+            for (redirect in listOf(true, false)) {
+                val url = target.url("/cdn").toString()
+                if (redirect) repeat(3) {
+                    server.enqueue(MockResponse().setResponseCode(302).setHeader("Location", url))
+                } else server.enqueue(MockResponse().setResponseCode(503))
+                target.enqueue(MockResponse().setHeader("Content-Length", "3"))
+                repeat(2) { target.enqueue(MockResponse().setBody("abc")) }
+                val request = DownloadRequest(
+                    taskId = "credentials", url = server.url("/file").toString(),
+                    mirrorUrls = if (redirect) emptyList() else listOf(url),
+                    headers = mapOf("Cookie" to "session=test", "Authorization" to "Basic test"),
+                    workDir = temp.newFolder()
+                )
+                val result = ChunkedDownloadEngine(client, allowLocalTestServer = true).download(request)
+                assertEquals("abc", result.partFile.readText())
+                repeat(3) {
+                    val received = target.takeRequest(2, TimeUnit.SECONDS)!!
+                    assertEquals(null, received.getHeader("Cookie"))
+                    assertEquals(null, received.getHeader("Authorization"))
+                }
+            }
+        }
+    }
+
+    @Test
+    fun rejectsPrivateDestinationBeforeConnecting() = runBlocking {
+        val request = DownloadRequest(taskId = "blocked", url = server.url("/").toString(), workDir = temp.newFolder())
+        assertTrue(runCatching { ChunkedDownloadEngine(client).download(request) }.exceptionOrNull() is DownloadException)
+        assertEquals(0, server.requestCount)
+    }
+
+    @Test
+    fun emptyRangeResponseFallsBackToEmptyStream() = runBlocking {
+        server.enqueue(MockResponse().setResponseCode(405))
+        server.enqueue(MockResponse().setResponseCode(416).setHeader("Content-Range", "bytes */0"))
+        server.enqueue(MockResponse().setBody(""))
+        val request = DownloadRequest(taskId = "empty", url = server.url("/empty").toString(), workDir = temp.newFolder())
+        val result = ChunkedDownloadEngine(client, allowLocalTestServer = true).download(request)
+        assertTrue(result.partFile.exists())
+        assertEquals(0L, result.partFile.length())
+    }
+
+    @Test
+    fun cancellationUnblocksStalledBodyRead() = runBlocking {
+        server.enqueue(MockResponse().setHeader("Content-Length", "10"))
+        server.enqueue(MockResponse().setBody("0123456789"))
+        server.enqueue(MockResponse().setBody("0123456789").throttleBody(1, 5, TimeUnit.SECONDS))
+        val started = CompletableDeferred<Unit>()
+        val request = DownloadRequest(taskId = "stall", url = server.url("/stall").toString(), workDir = temp.newFolder())
+        val job = launch(Dispatchers.IO) {
+            ChunkedDownloadEngine(client, allowLocalTestServer = true).download(request) {
+                if (it.downloadedBytes > 0) started.complete(Unit)
+            }
+        }
+        withTimeout(3000) { started.await() }
+        kotlinx.coroutines.delay(100)
+        withTimeout(1500) { job.cancelAndJoin() }
     }
 
     @Test
@@ -485,7 +549,7 @@ class ChunkedDownloadEngineTest {
             url = server.url("/file").toString(),
             workDir = temp.newFolder("invalid")
         )
-        val error = runCatching { ChunkedDownloadEngine(client).download(request) }.exceptionOrNull()
+        val error = runCatching { ChunkedDownloadEngine(client, allowLocalTestServer = true).download(request) }.exceptionOrNull()
         assertTrue(error is DownloadException)
         assertEquals(DownloadErrorCode.INVALID_INPUT, (error as DownloadException).code)
     }
@@ -520,7 +584,7 @@ class ChunkedDownloadEngineTest {
                 return rangeResponse(data, parsed.first, parsed.second)
             }
         }
-        val result = ChunkedDownloadEngine(client).download(request)
+        val result = ChunkedDownloadEngine(client, allowLocalTestServer = true).download(request)
         assertTrue(result.partFile.readBytes().contentEquals(data))
         assertEquals(sha, result.sha256Hex)
         val parsedRanges = ranges.mapNotNull { parseRange(it) }
@@ -567,7 +631,7 @@ class ChunkedDownloadEngineTest {
             progressIntervalMs = 40L,
             workDir = folder
         )
-        val result = ChunkedDownloadEngine(client, refreshProvider = provider).download(request)
+        val result = ChunkedDownloadEngine(client, allowLocalTestServer = true, refreshProvider = provider).download(request)
         assertEquals(1, refreshCalls.get())
         assertEquals(1, result.refreshedCount)
         assertTrue(result.partFile.readBytes().contentEquals(data))
@@ -609,7 +673,7 @@ class ChunkedDownloadEngineTest {
             progressIntervalMs = 40L,
             workDir = folder
         )
-        val result = ChunkedDownloadEngine(client).download(request)
+        val result = ChunkedDownloadEngine(client, allowLocalTestServer = true).download(request)
         assertEquals(2, probeAttempts.get())
         assertTrue(result.partFile.readBytes().contentEquals(data))
         val gapMs = (probeTimes[1] - probeTimes[0]) / 1_000_000L

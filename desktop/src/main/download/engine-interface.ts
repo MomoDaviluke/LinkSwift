@@ -40,6 +40,7 @@ export interface IDownloadEngine {
 
 export interface DownloadEngineInitConfig {
   stateFilePath: string;
+  stateKey?: string;
   logDir?: string;
   defaultDownloadDir: string;
   defaultThreads: number;

@@ -200,9 +200,7 @@ private fun LinkSwiftContent(viewModel: MainViewModel) {
                             }
                         }
                     },
-                    onDownloadApk = { url, tagName ->
-                        viewModel.enqueueUpdateApk(url, tagName)
-                    }
+                    onDownloadApk = viewModel::enqueueUpdateApk
                 )
             }
         }

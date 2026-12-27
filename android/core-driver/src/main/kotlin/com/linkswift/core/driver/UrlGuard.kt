@@ -7,32 +7,8 @@ import java.net.URI
 object UrlGuard {
     val CONTROL_CHARS = Regex("[\\x00-\\x1f\\x7f]")
 
-    fun isDisallowedHostname(rawHostname: String): Boolean {
-        val host = rawHostname.trim().lowercase().removePrefix("[").removeSuffix("]").trimEnd('.')
-        if (host.isEmpty()) return true
-        if (host == "localhost" || host.endsWith(".localhost") || host == "0.0.0.0" || host == "::" || host == "::1") {
-            return true
-        }
-        if (Regex("^(?:0|10|127)\\.\\d{1,3}\\.\\d{1,3}\\.\\d{1,3}$").matches(host)) return true
-        if (Regex("^192\\.168\\.\\d{1,3}\\.\\d{1,3}$").matches(host)) return true
-        if (Regex("^169\\.254\\.\\d{1,3}\\.\\d{1,3}$").matches(host)) return true
-        if (Regex("^172\\.(?:1[6-9]|2\\d|3[01])\\.\\d{1,3}\\.\\d{1,3}$").matches(host)) return true
-        if (host.startsWith("fe80:") || (host.contains(':') && (host.startsWith("fc") || host.startsWith("fd")))) {
-            return true
-        }
-        if (host.startsWith("::ffff:")) {
-            val mapped = host.removePrefix("::ffff:")
-            if (mapped.contains('.')) return isDisallowedHostname(mapped)
-            val hex = Regex("^([0-9a-f]{1,4}):([0-9a-f]{1,4})$").find(mapped)
-            if (hex != null) {
-                val hi = hex.groupValues[1].toInt(16)
-                val lo = hex.groupValues[2].toInt(16)
-                val dotted = "${(hi shr 8) and 0xff}.${hi and 0xff}.${(lo shr 8) and 0xff}.${lo and 0xff}"
-                return isDisallowedHostname(dotted)
-            }
-        }
-        return false
-    }
+    fun isDisallowedHostname(rawHostname: String): Boolean =
+        com.linkswift.core.model.PublicAddress.blocked(rawHostname)
 
     fun hostMatchesSuffixes(hostname: String, suffixes: List<String>): Boolean {
         val host = hostname.trim().lowercase().trimEnd('.')

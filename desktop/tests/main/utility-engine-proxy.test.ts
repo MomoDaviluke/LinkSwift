@@ -983,6 +983,7 @@ describe('UtilityDownloadEngineProxy', () => {
     const proxy = new UtilityDownloadEngineProxy({
       workerPath: 'mock-worker.js',
       stateFilePath: join(dir, 'settings-carry.json'),
+      stateKey: Buffer.alloc(32, 6).toString('base64'),
       defaultDownloadDir: dir,
       defaultThreads: 2,
       maxConcurrentTasks: 2,
@@ -1014,6 +1015,7 @@ describe('UtilityDownloadEngineProxy', () => {
     controllers[0].crash(1);
     await waitFor(() => seenWorkerInitConfigs.length === 2);
     expect(seenWorkerInitConfigs[1]).toMatchObject({
+      stateKey: Buffer.alloc(32, 6).toString('base64'),
       defaultThreads: 6,
       adaptiveConcurrency: false
     });
@@ -1022,6 +1024,7 @@ describe('UtilityDownloadEngineProxy', () => {
     controllers[1].crash(1);
     await waitFor(() => seenFallbackConfig !== null);
     expect(seenFallbackConfig).toMatchObject({
+      stateKey: Buffer.alloc(32, 6).toString('base64'),
       defaultThreads: 6,
       adaptiveConcurrency: false
     });

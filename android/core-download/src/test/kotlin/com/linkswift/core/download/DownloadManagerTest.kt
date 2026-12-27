@@ -363,6 +363,19 @@ class DownloadManagerTest {
     }
 
     @Test
+    fun updateDigestMismatchPreventsExport() = runBlocking {
+        slow.set(false)
+        val task = manager.enqueue(EnqueueDownloadRequest(
+            url = server.url("/update.apk").toString(), fileName = "update.apk",
+            expectedSha256 = "sha256:" + "0".repeat(64)
+        ))
+        val failed = awaitTaskState(task.id, 15_000L) { it.status == DownloadTaskStatus.FAILED }
+        assertTrue(failed.errorMessage.orEmpty().contains("SHA-256"))
+        assertFalse(exporter.exported.containsKey(task.id))
+        assertFalse(exporter.stagingFile(task.id).exists())
+    }
+
+    @Test
     fun exportFailureRetainsStagingAndRetrySucceeds() = runBlocking {
         slow.set(false)
         exporter.failExport = true

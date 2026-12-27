@@ -24,6 +24,11 @@ import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicReference
 
 class Pan123DriverTest {
+    @Test fun rejectsNonCanonicalLocalAddresses() {
+        for (host in listOf("127.1", "2130706433", "100.64.1.2", "[::ffff:127.0.0.1]")) {
+            assertTrue(host, UrlGuard.isDisallowedHostname(host))
+        }
+    }
     private lateinit var server: MockWebServer
     private lateinit var client: OkHttpClient
     private lateinit var driver: Pan123Driver
@@ -199,6 +204,7 @@ class Pan123DriverTest {
     fun listDirUsesDesktopHeadersQueryAndParsesEntries() = runBlocking {
         val page = driver.listDir(null, null)
         assertEquals("pan123", page.driverId)
+        assertTrue(page.entries.isNotEmpty() && page.entries.all { it.driverId == "pan123" })
         assertEquals("0", page.dirId)
         assertEquals("/", page.path)
         assertEquals(2, page.entries.size)

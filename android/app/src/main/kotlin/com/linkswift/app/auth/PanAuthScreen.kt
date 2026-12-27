@@ -100,8 +100,13 @@ fun PanAuthScreen(
         busy = true
         statusText = "正在清理浏览器会话…"
         scope.launch {
-            runCatching { bridge.clearGlobalBrowserSession(webView) }
-            onDismiss()
+            try {
+                bridge.clearGlobalBrowserSession(webView)
+            } finally {
+                dismissing.set(false)
+                busy = false
+                onDismiss()
+            }
         }
     }
 
@@ -178,10 +183,17 @@ fun PanAuthScreen(
         webView.settings.userAgentString = authSpec.userAgent(useDesktopUa)
         runCatching { webView.clearCache(true) }
         webView.clearHistory()
-        bridge.clearGlobalBrowserSession(webView)
+        val ready = try {
+            bridge.clearGlobalBrowserSession(webView)
+        } finally {
+            busy = false
+        }
+        if (!ready) {
+            statusText = "会话清理失败，请关闭后重新登录"
+            return@LaunchedEffect
+        }
         webView.settings.userAgentString = authSpec.userAgent(useDesktopUa)
         runCatching { webView.loadUrl(authSpec.loginUrl) }
-        busy = false
         statusText = "请在页面完成登录，检测到关键 Cookie 后将自动导入"
     }
 

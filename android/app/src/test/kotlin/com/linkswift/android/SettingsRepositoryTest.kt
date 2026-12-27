@@ -1,7 +1,6 @@
 package com.linkswift.android
 
 import com.linkswift.core.model.AppSettings
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 import kotlinx.serialization.json.Json
@@ -57,16 +56,9 @@ class SettingsRepositoryTest {
             repeat(threads * perThread) { expected = (expected % 64) + 1 }
             assertEquals(expected, repository.settings.value.defaultThreads)
 
-            withTimeout(10_000L) {
-                while (true) {
-                    val decoded = runCatching {
-                        json.decodeFromString(AppSettings.serializer(), file.readText(Charsets.UTF_8))
-                    }.getOrNull()
-                    if (decoded?.defaultThreads == expected) break
-                    delay(20L)
-                }
-            }
-            delay(100L)
+            withTimeout(10_000L) { repository.closeAndJoin() }
+            val decoded = json.decodeFromString(AppSettings.serializer(), file.readText(Charsets.UTF_8))
+            assertEquals(expected, decoded.defaultThreads)
             val leftovers = temp.root.listFiles().orEmpty().filter { it.name.contains(".tmp.") }
             assertTrue("persist must clean temporary files: $leftovers", leftovers.isEmpty())
             assertFalse(file.readText(Charsets.UTF_8).isBlank())

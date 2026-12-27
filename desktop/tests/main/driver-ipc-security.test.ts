@@ -286,6 +286,19 @@ describe('driver and webdav IPC security', () => {
     }
   });
 
+  it('rejects embedded credentials and non-local download destinations', async () => {
+    const h = createHarness();
+    try {
+      for (const channel of ['download:enqueue', 'gm:enqueue-download', 'download:update-url']) {
+        await expect(h.call(channel, { id: 'one', url: 'https://user@example.com/a' })).rejects.toThrow();
+      }
+      for (const saveDir of ['../files', '//host/share']) {
+        await expect(h.call('download:enqueue', { url: 'https://example.com/a', saveDir })).rejects.toThrow();
+      }
+      expect(h.enqueuedInputs).toHaveLength(0);
+    } finally { h.ipcHandle.dispose(); }
+  });
+
   it('releases a paused web control when the shell removes the task', async () => {
     const h = createHarness();
     try {

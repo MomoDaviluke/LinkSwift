@@ -347,7 +347,7 @@ export async function planFolderDownload(
     if (entry.path) visitedPaths.add(normalizePathKey(entry.path));
   };
   const wasVisited = (entry: NativeFileEntry): boolean => {
-    if (entry.id && visitedIds.has(entry.id.trim())) return true;
+    if (entry.id?.trim()) return visitedIds.has(entry.id.trim());
     if (entry.path && visitedPaths.has(normalizePathKey(entry.path))) return true;
     return false;
   };
