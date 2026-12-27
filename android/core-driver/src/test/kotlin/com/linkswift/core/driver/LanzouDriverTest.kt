@@ -25,6 +25,7 @@ import java.util.concurrent.atomic.AtomicReference
 class LanzouDriverTest {
     private lateinit var server: MockWebServer
     private lateinit var evilServer: MockWebServer
+    private lateinit var evilOrigin: String
     private lateinit var client: OkHttpClient
     private lateinit var driver: LanzouDriver
     private lateinit var mode: AtomicReference<String>
@@ -54,6 +55,9 @@ class LanzouDriverTest {
             .build()
         mode = AtomicReference("normal")
         val host = server.url("/").host
+        // MockWebServer may choose localhost or a loopback IP depending on the OS.
+        val otherHost = if (host == "localhost") "127.0.0.1" else "localhost"
+        evilOrigin = "http://$otherHost:${evilServer.port}"
         driver = LanzouDriver(
             LanzouDriverOptions(
                 httpClient = client,
@@ -74,7 +78,7 @@ class LanzouDriverTest {
                             "sameHostRedirect" -> MockResponse().setResponseCode(302)
                                 .setHeader("Location", "/iShareReal")
                             "redirectExternal" -> MockResponse().setResponseCode(302)
-                                .setHeader("Location", "http://localhost:${evilServer.port}/steal")
+                                .setHeader("Location", "$evilOrigin/steal")
                             "redirectExternalHttps" -> MockResponse().setResponseCode(302)
                                 .setHeader("Location", "https://evil.example.com/steal")
                             "429" -> MockResponse().setResponseCode(429)
@@ -149,7 +153,7 @@ class LanzouDriverTest {
             .setBody(body)
 
     private fun domBaseForMode(): String = when (mode.get()) {
-        "maliciousDom" -> "http://localhost:${evilServer.port}"
+        "maliciousDom" -> "$evilOrigin"
         "maliciousDomMetadata" -> "https://169.254.169.254"
         "maliciousDomPrivate" -> "https://10.0.0.5"
         else -> server.url("/").toString().trimEnd('/')
